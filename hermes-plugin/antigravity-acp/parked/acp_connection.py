@@ -150,6 +150,7 @@ class AcpConnection:
         cwd: str,
         *,
         mux_env: Mapping[str, str] | None = None,
+        base_env: Mapping[str, str] | None = None,
         client_info: Mapping[str, str] | None = None,
         client_capabilities: Mapping[str, Any] | None = None,
         client_handlers: Mapping[str, ClientHandler] | None = None,
@@ -160,6 +161,7 @@ class AcpConnection:
         self._argv = [command, *args]
         self._cwd = cwd
         self._mux_env = dict(mux_env or {})
+        self._base_env = dict(base_env) if base_env is not None else None
         self._client_info = dict(client_info) if client_info is not None else dict(INITIALIZE_PARAMS["clientInfo"])
         self._client_capabilities_override = dict(client_capabilities) if client_capabilities is not None else None
         self._client_handlers: dict[str, ClientHandler] = dict(client_handlers or {})
@@ -200,7 +202,7 @@ class AcpConnection:
     # -- lifecycle -----------------------------------------------------------------
 
     def start(self) -> None:
-        env = _build_subprocess_env()
+        env = dict(self._base_env) if self._base_env is not None else _build_subprocess_env()
         env.update(self._mux_env)
         popen_kwargs: dict[str, Any] = {
             "cwd": self._cwd,

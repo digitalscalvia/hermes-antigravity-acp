@@ -7,12 +7,20 @@ import json
 import os
 import shutil
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from . import plugin_config as _plugin_config
 from ._hermes_seam import _conversation_affinity, _DualModeCompletionCreate, completion_to_stream_chunks
+from ._upstream import (
+    _build_subprocess_env,
+    _configured_isolated_home,
+    build_hermes_subprocess_env,
+    get_hermes_home,
+    hermes_runtime_present,
+)
 from .acp_connection import AcpConnection
 from .conversation import (
     Conversation,
@@ -34,9 +42,10 @@ def max_failovers() -> int:
     return default_max_failovers()
 
 
-def thinking_level(reasoning_effort: Any) -> str | None:
+def thinking_level(reasoning_effort: Any, source_env: Mapping[str, str] | None = None) -> str | None:
     """agy thinking level for Hermes' effort; None keeps the model id's own level."""
-    override = os.environ.get(THINKING_ENV, "").strip().lower()
+    env_view = source_env if source_env is not None else os.environ
+    override = str(env_view.get(THINKING_ENV, "") or "").strip().lower()
     if override:
         return _EFFORT_TO_THINKING.get(override)
     cfg = _plugin_config.get_setting("thinking_level")
@@ -60,15 +69,27 @@ def _default_official_command() -> str:
     return shutil.which(launcher_name) or launcher_name
 
 
-def _configured_command() -> str:
+def _configured_command(source_env: Mapping[str, str] | None = None) -> str:
+    env_view = source_env if source_env is not None else os.environ
     return (
-        os.environ.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "").strip()
-        or os.environ.get("HERMES_ANTIGRAVITY_ACP_COMMAND", "").strip()
+        str(env_view.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "") or "").strip()
+        or str(env_view.get("HERMES_ANTIGRAVITY_ACP_COMMAND", "") or "").strip()
     )
 
 
-def _default_command() -> tuple[str, list[str]]:
-    return (_configured_command() or _default_official_command()), []
+def _default_command(source_env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
+    return (_configured_command(source_env) or _default_official_command()), []
+
+
+def _capture_turn_env() -> tuple[dict[str, str], str, str, dict[str, str]]:
+    """Capture profile-scoped raw env, owner home, isolated home, and filtered child env
+    on the active turn thread before handing off to any opener thread."""
+    hermes_env = build_hermes_subprocess_env()
+    raw_env = hermes_env if hermes_env is not None else dict(os.environ)
+    owner_home = str(get_hermes_home().resolve()) if hermes_runtime_present() else ""
+    isolated_home = _configured_isolated_home(raw_env) or ""
+    child_env = _build_subprocess_env(raw_env=raw_env)
+    return raw_env, owner_home, isolated_home, child_env
 
 
 def _mux_model_env_value(model: str | None) -> str:
@@ -78,15 +99,35 @@ def _mux_model_env_value(model: str | None) -> str:
     return value
 
 
-def _spawn_factory(command: str, args: list[str]):
+def _spawn_factory(
+    command: str,
+    args: list[str],
+    *,
+    env_state: dict[str, dict[str, str] | None] | None = None,
+    env_lock: threading.Lock | None = None,
+    base_env: Mapping[str, str] | None = None,
+    source_env: Mapping[str, str] | None = None,
+):
+    state = env_state if env_state is not None else {
+        "base_env": dict(base_env) if base_env is not None else None,
+        "source_env": dict(source_env) if source_env is not None else None,
+    }
+    lock = env_lock or threading.Lock()
+
     def spawn(key: str, cwd: str, model: str | None = None) -> AcpConnection:
+        with lock:
+            cur_base = dict(state["base_env"]) if state.get("base_env") is not None else None
+            cur_source = dict(state["source_env"]) if state.get("source_env") is not None else None
         mux_env: dict[str, str] = {}
         if key:
             mux_env["ACP_MUX_AFFINITY"] = key
         norm_model = _mux_model_env_value(model)
         if norm_model:
             mux_env["ACP_MUX_MODEL"] = norm_model
-        conn = AcpConnection(command, args, cwd, mux_env=mux_env or None)
+        conn_kwargs: dict[str, Any] = {"mux_env": mux_env or None}
+        if cur_base is not None:
+            conn_kwargs["base_env"] = cur_base
+        conn = AcpConnection(command, args, cwd, **conn_kwargs)
         try:
             conn.start()
             conn.initialize(
@@ -95,6 +136,7 @@ def _spawn_factory(command: str, args: list[str]):
                     INITIALIZE_TIMEOUT_ENV,
                     INITIALIZE_TIMEOUT_SECONDS,
                     minimum=1.0,
+                    source_env=cur_source,
                 )
             )
         except BaseException:
@@ -104,16 +146,56 @@ def _spawn_factory(command: str, args: list[str]):
     return spawn
 
 
-_registries: dict[tuple[str, tuple[str, ...]], Registry] = {}
+_registries: dict[tuple[str, str, str, tuple[str, ...]], Registry] = {}
+_registry_env_states: dict[tuple[str, str, str, tuple[str, ...]], tuple[dict[str, dict[str, str] | None], threading.Lock]] = {}
 _registries_lock = threading.Lock()
 
 
-def _registry(command: str, args: list[str]) -> Registry:
-    key = (command, tuple(args))
+def _registry(
+    command: str,
+    args: list[str],
+    *,
+    owner_home: str | None = None,
+    isolated_home: str | None = None,
+    base_env: Mapping[str, str] | None = None,
+    source_env: Mapping[str, str] | None = None,
+) -> Registry:
+    resolved_owner = (
+        owner_home
+        if owner_home is not None
+        else (str(get_hermes_home().resolve()) if hermes_runtime_present() else "")
+    )
+    resolved_iso = (
+        isolated_home
+        if isolated_home is not None
+        else (_configured_isolated_home(source_env) or "")
+    )
+    key = (resolved_owner, resolved_iso, command, tuple(args))
     with _registries_lock:
         reg = _registries.get(key)
         if reg is None:
-            reg = _registries[key] = Registry(_spawn_factory(command, args))
+            env_state: dict[str, dict[str, str] | None] = {
+                "base_env": dict(base_env) if base_env is not None else None,
+                "source_env": dict(source_env) if source_env is not None else None,
+            }
+            env_lock = threading.Lock()
+            _registry_env_states[key] = (env_state, env_lock)
+            reg = _registries[key] = Registry(
+                _spawn_factory(command, args, env_state=env_state, env_lock=env_lock),
+                env_source=source_env,
+            )
+        else:
+            pair = _registry_env_states.get(key)
+            if pair is not None:
+                env_state, env_lock = pair
+                with env_lock:
+                    if base_env is not None:
+                        env_state["base_env"] = dict(base_env)
+                    if source_env is not None:
+                        env_state["source_env"] = dict(source_env)
+            if source_env is not None:
+                with reg._lock:
+                    reg._env_source = dict(source_env)
         return reg
 
 
@@ -173,11 +255,20 @@ class AntigravityAcpMcpClient:
                                 tools: list[dict[str, Any]] | None = None, stream: bool = False,
                                 reasoning_effort: Any = None, **_: Any) -> Any:
         messages = list(messages or [])
-        registry = _registry(self._command, self._args)
+        raw_env, owner_home, isolated_home, child_env = _capture_turn_env()
+        command = _configured_command(raw_env) or self._command
+        registry = _registry(
+            command,
+            self._args,
+            owner_home=owner_home,
+            isolated_home=isolated_home,
+            base_env=child_env,
+            source_env=raw_env,
+        )
         key = _conversation_affinity(messages, os.getcwd())
         conv = registry.get(key)
         token = threading.Event()  # request-scoped cancel token
-        thinking = thinking_level(reasoning_effort)
+        thinking = thinking_level(reasoning_effort, raw_env)
         with self._inflight_lock:
             self._inflight = (conv, token)
         try:

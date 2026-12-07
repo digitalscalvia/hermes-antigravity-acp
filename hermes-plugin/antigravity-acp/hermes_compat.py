@@ -94,18 +94,24 @@ def get_hermes_home_for_video() -> Path | None:
 def build_hermes_subprocess_env() -> dict[str, str] | None:
     """Ask Hermes' credential-aware environment policy; None selects the safe local allowlist.
 
-    The returned mapping is a base, never the child contract: upstream
-    ``hermes_subprocess_env(inherit_credentials=True)`` intentionally retains
-    Tier-2 provider credentials for children that need them. The caller in
-    ``client.py`` narrows any result through the ACP child minimum-environment
+    Prefers ``served_profile_child_env(inherit_credentials=True)`` on the loaded
+    ``tools.environments.local`` module when available (Hermes >= v0.23.6) so
+    multiplexed ``serve`` / ``gateway`` sessions overlay the active routed
+    profile's ``.env`` and strip launch-profile residues rather than inheriting
+    the launch profile's process-global ``os.environ``. Falls back to
+    ``hermes_subprocess_env(inherit_credentials=True)`` on older cores.
+    The caller narrows any result through the ACP child minimum-environment
     contract before spawning.
     """
     try:
         from tools.environments.local import hermes_subprocess_env
     except ImportError:
         return None
+    local_mod = sys.modules.get("tools.environments.local")
+    served_fn = getattr(local_mod, "served_profile_child_env", None) if local_mod is not None else None
+    fn = served_fn if callable(served_fn) else hermes_subprocess_env
     try:
-        return hermes_subprocess_env(inherit_credentials=True)
+        return fn(inherit_credentials=True)
     except Exception as exc:
         if hermes_runtime_present():
             raise RuntimeError(

@@ -14,20 +14,23 @@ from __future__ import annotations
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from providers import register_provider
 from providers.base import ProviderProfile
 
 from . import plugin_config as _plugin_config
-from .client import _configured_command, _default_official_command
+from .client import _capture_turn_env, _configured_command, _default_official_command
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
 _DISCOVERY_TTL_MAX_SECONDS = 86400.0
 
 
-def _discovery_ttl() -> float:
+def _discovery_ttl(source_env: Mapping[str, str] | None = None) -> float:
     """Operator TTL override, read per call; garbage/negative/NaN fall back to the default, never crash."""
     return _plugin_config.resolve_float(
         "discovery_ttl_seconds",
@@ -35,6 +38,7 @@ def _discovery_ttl() -> float:
         _DISCOVERY_TTL_DEFAULT_SECONDS,
         minimum=0.0,
         maximum_clamp=_DISCOVERY_TTL_MAX_SECONDS,
+        source_env=source_env,
     )
 
 
@@ -143,23 +147,38 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         return rows
 
     def _server_model_rows(self) -> list[dict[str, Any]] | None:
-        launcher = (_configured_command() or self.process_command, tuple(self.process_args))
-        cached = getattr(self, "_models_cache", None)
-        if cached is not None and cached[2] == launcher and time.monotonic() < cached[0]:
-            return list(cached[1])
+        try:
+            raw_env, owner_home, isolated_home, child_env = _capture_turn_env()
+        except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
+            return None
+        launcher = (_configured_command(raw_env) or self.process_command, tuple(self.process_args))
+        cache_key = (owner_home, isolated_home, launcher)
+        cache_lock = getattr(self, "_models_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            self._models_cache_lock = cache_lock
+        with cache_lock:
+            cache_map = getattr(self, "_models_cache", None)
+            if not isinstance(cache_map, dict):
+                cache_map = {}
+                self._models_cache = cache_map
+            cached = cache_map.get(cache_key)
+            if cached is not None and time.monotonic() < cached[0]:
+                return list(cached[1])
         try:
             from .acp_connection import AcpConnection
 
-            conn = AcpConnection(launcher[0], list(launcher[1]), os.path.expanduser("~"))
-            conn.start()
-            try:
-                conn.initialize(timeout=60.0)
-                sess = conn.request("session/new", {"cwd": conn.cwd, "mcpServers": []}, timeout=90.0)
-                sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
-                if sid:
-                    conn.close_session(sid)  # ACP v1 courtesy before the process teardown
-            finally:
-                conn.close()
+            with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
+                conn = AcpConnection(launcher[0], list(launcher[1]), discover_cwd, base_env=child_env)
+                conn.start()
+                try:
+                    conn.initialize(timeout=60.0)
+                    sess = conn.request("session/new", {"cwd": conn.cwd, "mcpServers": []}, timeout=90.0)
+                    sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
+                    if sid:
+                        conn.close_session(sid)  # ACP v1 courtesy before the process teardown
+                finally:
+                    conn.close()
         except Exception:  # noqa: BLE001 - discovery failure must fail closed, never fake a picker
             return None
         models = sess.get("models") if isinstance(sess, dict) else None
@@ -182,7 +201,8 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             rows.append(row)
         if not rows:
             return None
-        self._models_cache = (time.monotonic() + _discovery_ttl(), list(rows), launcher)
+        with cache_lock:
+            cache_map[cache_key] = (time.monotonic() + _discovery_ttl(raw_env), list(rows))
         return rows
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,

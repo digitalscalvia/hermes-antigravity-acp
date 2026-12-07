@@ -20,6 +20,7 @@ Rule (plan component 4): a cancelled session is never prompted again; the next r
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import importlib.util
 import inspect
@@ -35,7 +36,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -1400,7 +1401,8 @@ class Conversation:
             except BaseException as exc:  # noqa: BLE001 - re-raised on the create thread
                 done["error"] = exc
 
-        th = threading.Thread(target=opener, name=f"acp-open-{gen}", daemon=True)
+        ctx = contextvars.copy_context()
+        th = threading.Thread(target=lambda: ctx.run(opener), name=f"acp-open-{gen}", daemon=True)
         th.start()
         while th.is_alive():
             th.join(0.2)
@@ -2044,19 +2046,21 @@ class Registry:
     """
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
-                 max_idle_warm: int | None = None, max_failovers: int | None = None):
+                 max_idle_warm: int | None = None, max_failovers: int | None = None,
+                 env_source: Mapping[str, str] | None = None):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
+        self._env_source = dict(env_source) if env_source is not None else None
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
 
     def _limits(self) -> tuple[float, int]:
         ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
-            "idle_ttl_seconds", IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0)
+            "idle_ttl_seconds", IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0, source_env=self._env_source)
         cap = self._max_idle_warm if self._max_idle_warm is not None else _plugin_config.resolve_int(
-            "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0)
+            "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0, source_env=self._env_source)
         return ttl, max(0, cap)
 
     def get(self, key: str) -> Conversation:

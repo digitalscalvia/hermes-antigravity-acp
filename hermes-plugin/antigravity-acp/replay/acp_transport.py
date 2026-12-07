@@ -268,19 +268,49 @@ def _acp_child_env_filter(
     return narrowed
 
 
+ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+
+
+def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> str | None:
+    """Return the validated absolute directory from ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME``.
+
+    When *source_env* is explicitly provided (profile-scoped Hermes env), read
+    ONLY from *source_env* so a sibling or launch profile's ``os.environ`` value
+    can never bleed in. Fails closed if configured to a relative or missing path.
+    """
+    env_view = source_env if source_env is not None else os.environ
+    raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise RuntimeError(f"{ISOLATED_HOME_ENV} must be an absolute directory path: {raw!r}")
+    if not candidate.is_dir():
+        raise RuntimeError(f"{ISOLATED_HOME_ENV} points to a missing or non-directory path: {candidate}")
+    return str(candidate.resolve())
+
+
 def build_subprocess_env(
-    *, build_hermes_env_fn: Callable[[], dict[str, str] | None] = build_hermes_subprocess_env
+    raw_env: Mapping[str, str] | None = None,
+    *,
+    build_hermes_env_fn: Callable[[], dict[str, str] | None] = build_hermes_subprocess_env,
 ) -> dict[str, str]:
     """Build the ACP child environment under the ACP minimum contract."""
-    child_home = _resolve_home_dir()
-    env = build_hermes_env_fn()
-    if env is None:
-        env = dict(os.environ)
-    env = _acp_child_env_filter(env, profile_home=child_home)
+    if raw_env is not None:
+        resolved_raw = dict(raw_env)
+    else:
+        hermes_env = build_hermes_env_fn()
+        resolved_raw = hermes_env if hermes_env is not None else dict(os.environ)
+    isolated_home = _configured_isolated_home(resolved_raw)
+    child_home = isolated_home or _resolve_home_dir()
+    env = _acp_child_env_filter(resolved_raw, profile_home=child_home)
     if hermes_runtime_present():
         env["HERMES_HOME"] = str(get_hermes_home())
     env["HOME"] = child_home
     apply_subprocess_home_env(env)
+    if isolated_home is not None:
+        env["HOME"] = isolated_home
+        env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
     return env
 
 

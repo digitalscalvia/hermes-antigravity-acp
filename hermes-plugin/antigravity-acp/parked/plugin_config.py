@@ -522,9 +522,11 @@ def resolve_int(
     default: int,
     *,
     minimum: int | None = None,
+    source_env: Mapping[str, str] | None = None,
 ) -> int:
     """Resolve integer setting via ``env_var > config.yaml > default``."""
-    raw_env = os.environ.get(env_var, "").strip()
+    env_view = source_env if source_env is not None else os.environ
+    raw_env = str(env_view.get(env_var, "") or "").strip()
     if raw_env:
         try:
             value = int(raw_env)
@@ -556,9 +558,11 @@ def resolve_float(
     minimum: float | None = None,
     exclusive_minimum: float | None = None,
     maximum_clamp: float | None = None,
+    source_env: Mapping[str, str] | None = None,
 ) -> float:
     """Resolve finite float setting via ``env_var > config.yaml > default``."""
-    raw_env = os.environ.get(env_var, "").strip()
+    env_view = source_env if source_env is not None else os.environ
+    raw_env = str(env_view.get(env_var, "") or "").strip()
     if raw_env:
         try:
             value = float(raw_env)
@@ -585,9 +589,16 @@ def resolve_float(
     return min(value, maximum_clamp) if maximum_clamp is not None else value
 
 
-def resolve_bool_flag(key: str, env_var: str, default: bool = False) -> bool:
+def resolve_bool_flag(
+    key: str,
+    env_var: str,
+    default: bool = False,
+    *,
+    source_env: Mapping[str, str] | None = None,
+) -> bool:
     """Resolve boolean setting via ``env_var ("1") > config.yaml > default``."""
-    raw_env = os.environ.get(env_var, "").strip()
+    env_view = source_env if source_env is not None else os.environ
+    raw_env = str(env_view.get(env_var, "") or "").strip()
     if raw_env:
         return raw_env == "1"
     cfg = get_setting(key)

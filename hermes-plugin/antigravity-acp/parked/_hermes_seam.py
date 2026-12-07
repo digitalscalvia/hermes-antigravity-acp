@@ -23,6 +23,7 @@ Lockstep deviation log: auxiliary call isolation (``get_auxiliary_call_task`` an
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import os
@@ -323,9 +324,16 @@ def completion_to_stream_chunks(completion: SimpleNamespace) -> StreamChunks:
 class _AsyncCompatibleCompletion:
     """A completion that is awaitable in async code and attribute-compatible in sync code."""
 
-    def __init__(self, call: Callable[[], Any], *, stream: bool) -> None:
+    def __init__(
+        self,
+        call: Callable[[], Any],
+        *,
+        stream: bool,
+        context: contextvars.Context | None = None,
+    ) -> None:
         self._call = call
         self._stream = stream
+        self._context = context
         self._lock = threading.Lock()
         self._resolved = False
         self._result: Any = None
@@ -335,7 +343,7 @@ class _AsyncCompatibleCompletion:
         with self._lock:
             if not self._resolved:
                 try:
-                    self._result = self._call()
+                    self._result = self._context.run(self._call) if self._context is not None else self._call()
                 except BaseException as exc:
                     self._error = exc
                 self._resolved = True
@@ -387,7 +395,9 @@ class _DualModeCompletionCreate:
             asyncio.get_running_loop()
         except RuntimeError:
             return self._client._create_chat_completion(**kwargs)
+        captured_ctx = contextvars.copy_context()
         return _AsyncCompatibleCompletion(
             lambda: self._client._create_chat_completion(**kwargs),
             stream=bool(kwargs.get("stream", False)),
+            context=captured_ctx,
         )

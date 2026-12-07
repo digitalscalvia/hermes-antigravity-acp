@@ -26,7 +26,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -66,18 +66,24 @@ def get_hermes_home() -> Path:
 def build_hermes_subprocess_env() -> dict[str, str] | None:
     """Ask Hermes' credential-aware environment policy; None selects the safe local allowlist.
 
-    The returned mapping is a base, never the child contract: upstream
-    ``hermes_subprocess_env(inherit_credentials=True)`` intentionally retains
-    Tier-2 provider credentials for children that need them. The caller in
-    ``client.py`` narrows any result through the ACP child minimum-environment
+    Prefers ``served_profile_child_env(inherit_credentials=True)`` on the loaded
+    ``tools.environments.local`` module when available (Hermes >= v0.23.6) so
+    multiplexed ``serve`` / ``gateway`` sessions overlay the active routed
+    profile's ``.env`` and strip launch-profile residues rather than inheriting
+    the launch profile's process-global ``os.environ``. Falls back to
+    ``hermes_subprocess_env(inherit_credentials=True)`` on older cores.
+    The caller narrows any result through the ACP child minimum-environment
     contract before spawning.
     """
     try:
         from tools.environments.local import hermes_subprocess_env
     except ImportError:
         return None
+    local_mod = sys.modules.get("tools.environments.local")
+    served_fn = getattr(local_mod, "served_profile_child_env", None) if local_mod is not None else None
+    fn = served_fn if callable(served_fn) else hermes_subprocess_env
     try:
-        return hermes_subprocess_env(inherit_credentials=True)
+        return fn(inherit_credentials=True)
     except Exception as exc:
         if hermes_runtime_present():
             raise RuntimeError(
@@ -426,7 +432,30 @@ def _acp_child_env_filter(
     return narrowed
 
 
-def _build_subprocess_env() -> dict[str, str]:
+ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+
+
+def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> str | None:
+    """Return the validated absolute directory from ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME``.
+
+    When *source_env* is explicitly provided (profile-scoped Hermes env or caller
+    snapshot), read ONLY from *source_env* so a sibling or launch profile's
+    ``os.environ`` value can never bleed in. Fails closed if configured to a
+    relative or missing path.
+    """
+    env_view = source_env if source_env is not None else os.environ
+    raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise RuntimeError(f"{ISOLATED_HOME_ENV} must be an absolute directory path: {raw!r}")
+    if not candidate.is_dir():
+        raise RuntimeError(f"{ISOLATED_HOME_ENV} points to a missing or non-directory path: {candidate}")
+    return str(candidate.resolve())
+
+
+def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build the ACP child environment under the ACP minimum contract.
 
     Hermes' credential-aware subprocess policy is the base when available; the
@@ -436,15 +465,22 @@ def _build_subprocess_env() -> dict[str, str]:
     inherited ``ACP_MUX_*`` configuration can cross the process boundary —
     regardless of what the host policy returns.
     """
-    child_home = _resolve_home_dir()
-    env = build_hermes_subprocess_env()
-    if env is None:
-        env = dict(os.environ)
-    env = _acp_child_env_filter(env, profile_home=child_home)
+    resolved_raw: dict[str, str]
+    if raw_env is not None:
+        resolved_raw = dict(raw_env)
+    else:
+        hermes_env = build_hermes_subprocess_env()
+        resolved_raw = hermes_env if hermes_env is not None else dict(os.environ)
+    isolated_home = _configured_isolated_home(resolved_raw)
+    child_home = isolated_home or _resolve_home_dir()
+    env = _acp_child_env_filter(resolved_raw, profile_home=child_home)
     if hermes_runtime_present():
         env["HERMES_HOME"] = str(get_hermes_home())
     env["HOME"] = child_home
     apply_subprocess_home_env(env)
+    if isolated_home is not None:
+        env["HOME"] = isolated_home
+        env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
     return env
 
 
