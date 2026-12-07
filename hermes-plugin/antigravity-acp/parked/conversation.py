@@ -97,16 +97,21 @@ _GLOBAL_ACP_OPEN_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
-def _acp_open_guard(env_source: Mapping[str, str] | None = None):
-    src = env_source if env_source is not None else os.environ
-    raw_lock = str(src.get(OPEN_LOCK_FILE_ENV) or os.environ.get(OPEN_LOCK_FILE_ENV) or "").strip()
+def _acp_open_guard():
+    """Serialize ACP child spawn + session/new across threads (always) and processes (opt-in lockfile).
+
+    Reads process-level ``HERMES_ANTIGRAVITY_ACP_OPEN_LOCK_FILE`` (or ``.acp-open.lock`` inside an
+    existing ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` directory) when present; set to ``off`` to
+    keep in-process thread serialization only.
+    """
+    raw_lock = str(os.environ.get(OPEN_LOCK_FILE_ENV) or "").strip()
     lock_file: Path | None = None
     if raw_lock.lower() in ("0", "false", "none", "off"):
         lock_file = None
     elif raw_lock:
         lock_file = Path(raw_lock).expanduser()
     else:
-        iso = str(src.get(_ISOLATED_HOME_ENV) or os.environ.get(_ISOLATED_HOME_ENV) or "").strip()
+        iso = str(os.environ.get(_ISOLATED_HOME_ENV) or "").strip()
         if iso:
             iso_path = Path(iso).expanduser()
             if iso_path.is_dir():
@@ -1565,9 +1570,14 @@ class Conversation:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
         open_exc: Exception | None = None
         session: AcpSession | None = None
-        with _acp_open_guard(getattr(self, "_env_source", None)):
-            if token.is_set() or self.closed:
+        with _acp_open_guard():
+            with self.lock:
+                cancelled = token.is_set() or self.closed
+                superseded = self.gen != gen
+            if cancelled:
                 raise CancelledByUser("request cancelled while waiting for ACP open lock")
+            if superseded:
+                raise ProviderError("superseded while waiting for ACP open lock")
             conn = self._connection(model)
             server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
                                      on_deadline=lambda call: self._on_deadline(gen, call)).start()

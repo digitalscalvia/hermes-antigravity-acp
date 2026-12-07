@@ -5,7 +5,12 @@ from __future__ import annotations
 import threading
 import time
 
-from antigravity_acp_mcp.conversation import OPEN_LOCK_FILE_ENV, _acp_open_guard
+import pytest
+from antigravity_acp_mcp.conversation import (
+    OPEN_LOCK_FILE_ENV,
+    ProviderError,
+    _acp_open_guard,
+)
 
 from ._support import SYS, TOOLS, make_conv
 
@@ -16,6 +21,7 @@ def test_concurrent_conversations_serialize_spawn_and_session_new(tmp_path, monk
     max_concurrent_opens = 0
     state_lock = threading.Lock()
     lock_file = tmp_path / "open.lock"
+    monkeypatch.setenv(OPEN_LOCK_FILE_ENV, str(lock_file))
 
     d1 = tmp_path / "c1"
     d2 = tmp_path / "c2"
@@ -23,7 +29,6 @@ def test_concurrent_conversations_serialize_spawn_and_session_new(tmp_path, monk
     d2.mkdir()
     conv1, _ = make_conv(d1, [[{"text": "from-1"}]])
     conv2, _ = make_conv(d2, [[{"text": "from-2"}]])
-    monkeypatch.setenv(OPEN_LOCK_FILE_ENV, str(lock_file))
 
     orig_spawn1 = conv1._spawn
     orig_spawn2 = conv2._spawn
@@ -52,7 +57,7 @@ def test_concurrent_conversations_serialize_spawn_and_session_new(tmp_path, monk
         try:
             res = conv.run([SYS, {"role": "user", "content": label}], TOOLS, "m")
             results[label] = res["text"]
-        except BaseException as exc:  # pragma: no cover
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover
             errors.append(exc)
 
     t1 = threading.Thread(target=worker, args=("one", conv1))
@@ -71,6 +76,28 @@ def test_concurrent_conversations_serialize_spawn_and_session_new(tmp_path, monk
         conv2.close()
 
 
-def test_open_guard_disables_lock_file_when_explicitly_off(tmp_path):
-    with _acp_open_guard({OPEN_LOCK_FILE_ENV: "off"}):
+def test_superseded_opener_bails_out_before_spawn(tmp_path, monkeypatch):
+    """An opener whose generation was superseded while waiting must not spawn or hold the lock."""
+    monkeypatch.setenv(OPEN_LOCK_FILE_ENV, "off")
+    conv, _ = make_conv(tmp_path, [[{"text": "never"}]])
+    spawn_called = False
+
+    def fail_spawn(*_a, **_kw):
+        nonlocal spawn_called
+        spawn_called = True
+        raise AssertionError("spawn must not run for superseded generation")
+
+    conv._spawn = fail_spawn
+    try:
+        conv.gen = 2
+        with pytest.raises(ProviderError, match="superseded"):
+            conv._open_and_prompt(1, [SYS, {"role": "user", "content": "stale"}], TOOLS, "m", "[]", threading.Event())
+        assert not spawn_called
+    finally:
+        conv.close()
+
+
+def test_open_guard_disables_lock_file_when_explicitly_off(monkeypatch):
+    monkeypatch.setenv(OPEN_LOCK_FILE_ENV, "off")
+    with _acp_open_guard():
         pass
