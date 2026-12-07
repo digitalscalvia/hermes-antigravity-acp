@@ -19,6 +19,7 @@ Rule (plan component 4): a cancelled session is never prompted again; the next r
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import inspect
@@ -38,6 +39,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeGuard
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 from . import plugin_config as _plugin_config
 from ._hermes_seam import get_runtime_session_env
@@ -82,6 +88,56 @@ IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
+OPEN_LOCK_FILE_ENV = "HERMES_ANTIGRAVITY_ACP_OPEN_LOCK_FILE"
+_ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+
+# Process-wide lock serializing agy child spawn + session/new so concurrent conversations
+# (e.g. main chat + auxiliary compression/review) do not race on shared Keychain/OAuth state.
+_GLOBAL_ACP_OPEN_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _acp_open_guard(env_source: Mapping[str, str] | None = None):
+    src = env_source if env_source is not None else os.environ
+    raw_lock = str(src.get(OPEN_LOCK_FILE_ENV) or os.environ.get(OPEN_LOCK_FILE_ENV) or "").strip()
+    lock_file: Path | None = None
+    if raw_lock.lower() in ("0", "false", "none", "off"):
+        lock_file = None
+    elif raw_lock:
+        lock_file = Path(raw_lock).expanduser()
+    else:
+        iso = str(src.get(_ISOLATED_HOME_ENV) or os.environ.get(_ISOLATED_HOME_ENV) or "").strip()
+        if iso:
+            iso_path = Path(iso).expanduser()
+            if iso_path.is_dir():
+                lock_file = iso_path / ".acp-open.lock"
+
+    with _GLOBAL_ACP_OPEN_LOCK:
+        fd: int | None = None
+        if lock_file is not None and _fcntl is not None:
+            try:
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            except OSError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 # Issue #170: the dedicated per-conversation working directory used to be created under
 # TMPDIR, which Hermes points at the pruned ``cache/scratch`` tree. An empty directory that
@@ -1507,16 +1563,24 @@ class Conversation:
                          model: str | None, tools_fp: str, token: threading.Event,
                          thinking: str | None = None) -> None:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
-        conn = self._connection(model)
-        server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
-                                 on_deadline=lambda call: self._on_deadline(gen, call)).start()
-        gate = PermissionGate(server.server_name, server.tool_names,
-                              on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
-                              on_our_tool_completed=server.mark_completed)
-        try:
-            session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
-                                  thinking=thinking)
-        except Exception as exc:
+        open_exc: Exception | None = None
+        session: AcpSession | None = None
+        with _acp_open_guard(getattr(self, "_env_source", None)):
+            if token.is_set() or self.closed:
+                raise CancelledByUser("request cancelled while waiting for ACP open lock")
+            conn = self._connection(model)
+            server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
+                                     on_deadline=lambda call: self._on_deadline(gen, call)).start()
+            gate = PermissionGate(server.server_name, server.tool_names,
+                                  on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
+                                  on_our_tool_completed=server.mark_completed)
+            try:
+                session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
+                                      thinking=thinking)
+            except Exception as exc:
+                open_exc = exc
+        if open_exc is not None:
+            exc = open_exc
             with self.lock:
                 if self.conn is conn:
                     self._conn_sessions += 1
@@ -1543,7 +1607,8 @@ class Conversation:
                     ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
                     drop_conn=True,
                 ) from None
-            raise
+            raise open_exc
+        assert session is not None
         abort: BaseException | None = None
         with self.lock:
             if self.conn is conn:
