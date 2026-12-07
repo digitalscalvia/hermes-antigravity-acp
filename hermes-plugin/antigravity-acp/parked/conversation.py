@@ -1249,10 +1249,29 @@ class Conversation:
                 self._turn_model = req_model
                 if self.server is not None:
                     self.server.clear_completed(preserve_parked=True)
-                for call in self.handed:
+                steer_msgs = list(getattr(decision, "steer_messages", None) or ())
+                if steer_msgs:
+                    logger.info(
+                        "acp-mcp: absorbing %d out-of-band /steer message(s) into held tool result",
+                        len(steer_msgs),
+                    )
+                last_idx = len(self.handed) - 1
+                for idx, call in enumerate(self.handed):
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
                     )
+                    if idx == last_idx and steer_msgs:
+                        extra_texts: list[str] = []
+                        extra_images: list[tuple[str, str]] = list(answer_images or ())
+                        for sm in steer_msgs:
+                            st = dedupe_system_messages(_text(sm.get("content")), self._seen_sys_msgs).strip()
+                            if st:
+                                extra_texts.append(st)
+                            extra_images.extend(images(sm.get("content")))
+                        if extra_texts:
+                            joined = "\n\n".join(extra_texts)
+                            answer_text = f"{answer_text}\n\n{joined}" if answer_text else joined
+                        answer_images = extra_images
                     # The tool result (text AND images) enters the server
                     # context here; _start_prompt is not called on this
                     # branch, so images must be priced at this point too

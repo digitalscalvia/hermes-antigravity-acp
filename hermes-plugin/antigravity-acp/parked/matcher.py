@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 BTW_FORK_MARKER = "The user asked a quick SIDE question with /btw"
+STEER_MARKER_PREFIX = "[OUT-OF-BAND USER MESSAGE"
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Decision:
     kind: str
     delta: list[dict[str, Any]] = field(default_factory=list)
     tool_results: dict[str, Any] = field(default_factory=dict)  # call id -> raw tool content (resume_held)
+    steer_messages: list[dict[str, Any]] = field(default_factory=list)  # out-of-band /steer user rows after tool rows
 
 
 IMAGE_PART_TYPES = ("image", "image_url", "input_image")
@@ -184,6 +186,14 @@ def _combine_expanded_tool_results(contents: list[Any]) -> Any:
     return json.dumps({"results": parsed}, ensure_ascii=False)
 
 
+def _is_steer_user_message(message: dict[str, Any]) -> bool:
+    """True for Hermes out-of-band /steer user messages injected right after tool results."""
+    return (
+        message.get("role") == "user"
+        and _text(message.get("content")).lstrip().startswith(STEER_MARKER_PREFIX)
+    )
+
+
 def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[Any] | None = None) -> Decision:
     msgs = [m for m in messages if isinstance(m, dict)]
     if view is None or view.consumed == 0:
@@ -198,23 +208,39 @@ def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[
             tool_calls = [tc for tc in (msgs[last_call].get("tool_calls") or []) if isinstance(tc, dict)]
             call_ids = [str(tc.get("id") or "") for tc in tool_calls]
             tail = msgs[last_call + 1:]
-            tail_ids = [str(m.get("tool_call_id") or "") for m in tail]
-            if (set(call_ids) == held and tail and all(m.get("role") == "tool" for m in tail)
+            tool_tail = [m for m in tail if m.get("role") == "tool"]
+            non_tool_tail = [m for m in tail if m.get("role") != "tool"]
+            all_tool_prefix = tail[:len(tool_tail)] == tool_tail
+            tail_ids = [str(m.get("tool_call_id") or "") for m in tool_tail]
+            matched_results: dict[str, Any] | None = None
+            is_expanded = False
+            if (set(call_ids) == held and tool_tail and all_tool_prefix
                     and len(tail_ids) == len(set(tail_ids)) and set(tail_ids) == held):
-                return Decision("resume_held", tool_results={str(m["tool_call_id"]): m.get("content")
-                                                             for m in tail})
-            if (len(call_ids) > len(held) and len(call_ids) == len(set(call_ids))
+                matched_results = {str(m["tool_call_id"]): m.get("content") for m in tool_tail}
+            elif (len(call_ids) > len(held) and len(call_ids) == len(set(call_ids))
                     and held.issubset(set(call_ids))
-                    and tail and all(m.get("role") == "tool" for m in tail)
+                    and tool_tail and all_tool_prefix
                     and len(tail_ids) == len(set(tail_ids)) and set(tail_ids) == set(call_ids)):
                 groups = _group_expanded_tool_calls(tool_calls, held)
                 if groups is not None:
-                    by_id = {str(m["tool_call_id"]): m.get("content") for m in tail}
-                    combined = {
+                    by_id = {str(m["tool_call_id"]): m.get("content") for m in tool_tail}
+                    matched_results = {
                         parent_id: _combine_expanded_tool_results([by_id[cid] for cid in cids])
                         for parent_id, cids in groups.items()
                     }
-                    return Decision("resume_held", tool_results=combined)
+                    is_expanded = True
+            if matched_results is not None:
+                if not non_tool_tail:
+                    return Decision("resume_held", tool_results=matched_results)
+                prefix_ok = (
+                    (last_call == view.consumed - 1
+                     and len(view.seen) >= view.consumed
+                     and [project(m) for m in msgs[:last_call]] == list(view.seen[:last_call]))
+                    if is_expanded
+                    else (len(msgs) > view.consumed and fingerprint(msgs[:view.consumed]) == view.prefix_fp)
+                )
+                if all(_is_steer_user_message(m) for m in non_tool_tail) and prefix_ok:
+                    return Decision("resume_held", tool_results=matched_results, steer_messages=non_tool_tail)
     if len(msgs) <= view.consumed or fingerprint(msgs[:view.consumed]) != view.prefix_fp:
         return Decision("replay")
     delta = msgs[view.consumed:]
