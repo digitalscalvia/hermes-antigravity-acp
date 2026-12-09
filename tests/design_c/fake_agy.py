@@ -197,6 +197,25 @@ def main():
                 if B.get("pre_prompt_usage") is not None:
                     update(sid, {"sessionUpdate": "usage_update", **B["pre_prompt_usage"]})
                 emit(reply)
+        elif method == "session/resume":
+            sid = str(params.get("sessionId") or "")
+            log(ev="resume", sid=sid, cwd=params.get("cwd"), meta=params.get("_meta"))
+            if B.get("resume_error") is not None:
+                emit({"jsonrpc": "2.0", "id": rid, "error": B["resume_error"]})
+                continue
+            state["sessions"][sid] = params["mcpServers"][0] if params.get("mcpServers") else None
+            result = {}
+            if B.get("resume_mismatch_sid"):
+                result["sessionId"] = B["resume_mismatch_sid"]
+            elif B.get("resume_echo_sid"):
+                result["sessionId"] = sid
+            if B.get("available_models") is not None:
+                result["models"] = {"availableModels": B["available_models"]}
+                if B.get("current_model"):
+                    result["models"]["currentModelId"] = B["current_model"]
+            if B.get("config_options") is not None:
+                result["configOptions"] = B["config_options"]
+            emit({"jsonrpc": "2.0", "id": rid, "result": result})
         elif method in ("session/set_model", "session/set_config_option"):
             sid_q = params.get("sessionId")
             if B.get("reject_mid_session_switch") and sid_q in state["prompted"]:

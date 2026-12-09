@@ -215,6 +215,75 @@ def new_session(
     return session
 
 
+def resume_session(
+    conn: AcpConnection,
+    *,
+    session_id: str,
+    mcp_server: dict[str, Any],
+    gate: PermissionGate,
+    model: str | None = None,
+    thinking: str | None = None,
+    switch_model_if_needed: bool = False,
+    previous_effective_model: str = "",
+) -> AcpSession:
+    """Re-attach an existing persisted ACP session to a fresh ParkedMcpServer via ``session/resume``.
+
+    Fail-closed: requires ``sessionCapabilities.resume``, refuses mismatched returned ``sessionId``,
+    and re-applies ``disabledTools`` / ``eagerMcpServers`` / ``mcpMaxOutputBytes`` on the resumed lane.
+    """
+    target_sid = str(session_id or "").strip()
+    if not target_sid:
+        raise AcpError("session/resume requires a non-empty sessionId")
+    if not conn.supports_session_resume:
+        raise AcpError("ACP server does not advertise sessionCapabilities.resume")
+    # Never log these params: mcp_server carries the bearer (L1).
+    result = conn.request(
+        "session/resume",
+        {
+            "sessionId": target_sid,
+            "cwd": conn.cwd,
+            "mcpServers": [mcp_server],
+            "_meta": {"antigravity": {"disabledTools": NATIVE_TOOLS,
+                                      **({"eagerMcpServers": [str(mcp_server.get("name") or "")]} if EAGER_MCP else {}),
+                                      "mcpMaxOutputBytes": MCP_MAX_OUTPUT_BYTES}},
+        },
+        timeout=60.0,
+    )
+    res = result if isinstance(result, dict) else {}
+    reported_sid = str(res.get("sessionId") or "").strip()
+    if reported_sid and reported_sid != target_sid:
+        raise AcpError(
+            f"session/resume returned mismatched sessionId ({reported_sid[:12]!r} != {target_sid[:12]!r})"
+        )
+    session = AcpSession(conn, target_sid, gate)
+    session.surface = {"models": res.get("models") or {},
+                       "configOptions": res.get("configOptions") or []}
+
+    def on_update(update: dict[str, Any]) -> None:
+        gate.observe_update(update)
+        if update.get("sessionUpdate") == "usage_update":
+            session.record_usage_update(update)
+            return
+        session.updates.put(update)
+
+    conn.attach_session(session.session_id, on_update, gate.decide)
+    picked = ""
+    reported_model = _reported_session_model(res)
+    if (model or thinking) and (
+        switch_model_if_needed or (reported_model and previous_effective_model and reported_model != previous_effective_model)
+    ):
+        while True:
+            try:
+                session.updates.get_nowait()
+            except queue.Empty:
+                break
+        picked = select_model(conn, session.session_id, res, model or "", thinking)
+    session.effective_model = picked or reported_model or previous_effective_model
+    logger.info("acp-mcp resumed model selection: requested_model=%s thinking=%s effective_model=%s",
+                model or "-", thinking or "-", session.effective_model or "-")
+    return session
+
+
 def _nearest(thinking: str, offered: list[str]) -> str | None:
     """The offered level closest to ``thinking`` (ties go to the lower level)."""
     if thinking not in THINKING_LEVELS:

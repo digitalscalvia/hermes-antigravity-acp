@@ -47,7 +47,12 @@ except ImportError:  # pragma: no cover - Windows
     _fcntl = None
 
 from . import plugin_config as _plugin_config
-from ._hermes_seam import get_runtime_session_env
+from ._hermes_seam import (
+    get_auxiliary_call_task,
+    get_current_write_origin,
+    get_runtime_session_env,
+    is_delegated_child_context,
+)
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
@@ -56,7 +61,14 @@ from .usage_contract import (
     image_estimate_tokens,
     usage_update_valid,
 )
-from .usage_store import record_in_turn_usage_delta
+from .usage_store import (
+    delete_parked_checkpoint,
+    load_parked_checkpoint,
+    parked_resume_enabled,
+    parked_resume_ttl_seconds,
+    record_in_turn_usage_delta,
+    save_parked_checkpoint,
+)
 from .matcher import (
     TurnView,
     IMAGE_PART_TYPES,
@@ -72,7 +84,7 @@ from .matcher import (
 )
 from .parked_mcp import DEFAULT_DEADLINE_SECONDS, ParkedCall, ParkedMcpServer
 from .permission import PermissionGate
-from .session import AcpSession, new_session, switch_model
+from .session import AcpSession, new_session, resume_session, switch_model
 
 logger = logging.getLogger(__name__)
 
@@ -466,12 +478,17 @@ class _Images:
     the model or a tool can type that string, and it must not decide where an image lands. ``blocks`` turns every
     sentinel into the visible marker and puts each newly attached image right after its own sentinel."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, start_number: int = 0) -> None:
+        self._offset = max(0, int(start_number))
         self.items: list[tuple[str, str]] = []
         self._index: dict[str, int] = {}
         self._sent = 0
         self._tag = "\x1eIMG" + secrets.token_hex(6) + ":"
         self._sentinel = re.compile(re.escape(self._tag) + r"(\d+)\x1f")
+
+    @property
+    def total_count(self) -> int:
+        return self._offset + len(self.items)
 
     def text(self, content: Any) -> str:
         if not isinstance(content, list) or not images(content):
@@ -491,7 +508,7 @@ class _Images:
                 n = self._index.get(img[0][1])
                 if n is None:
                     self.items.append(img[0])
-                    n = self._index[img[0][1]] = len(self.items)
+                    n = self._index[img[0][1]] = self._offset + len(self.items)
                 parts.append(f"{self._tag}{n}\x1f")
             else:
                 parts.append(str(part.get("text") or part.get("type") or ""))
@@ -503,17 +520,20 @@ class _Images:
         first = max(self._sent, len(self.items) - MAX_PROMPT_IMAGES)
         note = ""
         if first > self._sent:
-            skipped = f"#{self._sent + 1}" + (f"-#{first}" if first > self._sent + 1 else "")
+            s_lo = self._offset + self._sent + 1
+            s_hi = self._offset + first
+            skipped = f"#{s_lo}" + (f"-#{s_hi}" if s_hi > s_lo else "")
             note = f"(image {skipped} not attached: only the newest {MAX_PROMPT_IMAGES} are)\n\n"
         out: list[dict[str, Any]] = []
         buf, pos, attached = note, 0, set()
         for m in self._sentinel.finditer(text):
             n = int(m.group(1))
+            local_n = n - self._offset
             buf += text[pos:m.start()] + f"[image #{n}]"
             pos = m.end()
-            if first < n <= len(self.items) and n not in attached:
+            if first < local_n <= len(self.items) and n not in attached:
                 out.append({"type": "text", "text": buf})
-                mime, data = self.items[n - 1]
+                mime, data = self.items[local_n - 1]
                 out.append({"type": "image", "mimeType": mime, "data": data})
                 attached.add(n)
                 buf = ""
@@ -1225,8 +1245,15 @@ class Conversation:
                  collect_window: float = COLLECT_WINDOW_SECONDS,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
-                 fence: str | None = None, max_sessions_per_conn: int | None = None):
+                 fence: str | None = None, max_sessions_per_conn: int | None = None,
+                 env_source: Mapping[str, str] | None = None,
+                 resume_store_path: Path | None = None,
+                 resume_scope: str = ""):
         self.key = key
+        self._env_source = dict(env_source) if env_source is not None else None
+        self._resume_store_path = resume_store_path
+        self._resume_scope = str(resume_scope or "").strip()
+        self._ckpt_persisted = False
         self._spawn = spawn  # (key, cwd[, model=...]) -> started + initialized AcpConnection
         try:
             sig = inspect.signature(spawn)
@@ -1298,6 +1325,41 @@ class Conversation:
         self.last_used = time.monotonic()
         self.closed = False
 
+    def _is_detached_or_auxiliary(self) -> bool:
+        key = self.key or ""
+        if (
+            self.stateless
+            or "\0auxiliary:" in key
+            or ":auxiliary:" in key
+            or "\0background_review" in key
+            or "\0side_question" in key
+            or bool(get_auxiliary_call_task())
+        ):
+            return True
+        try:
+            if is_delegated_child_context():
+                return True
+        except Exception:  # noqa: BLE001 - fail-open outside Hermes runtime
+            pass
+        try:
+            if get_current_write_origin() in ("background_review", "side_question"):
+                return True
+        except Exception:  # noqa: BLE001 - fail-open outside Hermes runtime
+            pass
+        return False
+
+    def _disk_resume_eligible(self) -> bool:
+        if not self.key or self._resume_store_path is None or self._is_detached_or_auxiliary():
+            return False
+        return (
+            parked_resume_enabled(self._env_source)
+            and parked_resume_ttl_seconds(self._env_source) > 0
+        )
+
+    def _clear_disk_checkpoint_unlocked(self) -> None:
+        if self._resume_store_path is not None and self.key:
+            delete_parked_checkpoint(self._resume_store_path, self.key)
+
     # ---- public ---------------------------------------------------------------------------------------------
 
     def run(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
@@ -1352,13 +1414,46 @@ class Conversation:
         req_session_id = _capture_hermes_session_id()
         req_model = str(model or "").strip()
         tools_fp = json.dumps(mcp_tools(tools), sort_keys=True)
+        tools_digest = hashlib.sha256(tools_fp.encode("utf-8")).hexdigest()
+        disk_ckpt: dict[str, Any] | None = None
+        if only is None and self.view.consumed == 0 and self._disk_resume_eligible():
+            disk_ckpt = load_parked_checkpoint(
+                self._resume_store_path,
+                self.key,
+                expected_scope=self._resume_scope,
+                ttl_seconds=parked_resume_ttl_seconds(self._env_source),
+            )
         need_open = False
         need_switch = False
+        need_resume = False
         switch_delta: list[dict[str, Any]] = []
+        resume_delta: list[dict[str, Any]] = []
+        resume_ckpt: dict[str, Any] | None = None
+        invalidate_ckpt = False
         pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             decision = classify(messages, self.view, tools)
             why = ""
+            if (
+                only is None
+                and decision.kind == "replay"
+                and self.view.consumed == 0
+                and not self.view.retired
+                and disk_ckpt is not None
+                and self._disk_resume_eligible()
+            ):
+                msgs_clean = [m for m in messages if isinstance(m, dict)]
+                ckpt_consumed = int(disk_ckpt["consumed"])
+                if (
+                    disk_ckpt["tools_fp"] == tools_digest
+                    and 0 < ckpt_consumed < len(msgs_clean)
+                    and fingerprint(msgs_clean[:ckpt_consumed]) == disk_ckpt["prefix_fp"]
+                ):
+                    cand_delta = msgs_clean[ckpt_consumed:]
+                    if any(m.get("role") == "user" for m in cand_delta):
+                        decision.kind = "disk_resume"
+                        resume_ckpt = disk_ckpt
+                        resume_delta = cand_delta
             if decision.kind == "continue" and tools_fp != self.tools_fp:
                 decision.kind, why = "replay", "tool list changed"  # fixed per session
             elif decision.kind == "continue" and f"{model or ''}|{thinking or ''}" != self.model:
@@ -1386,6 +1481,12 @@ class Conversation:
             logger.info("acp-mcp turn: %s%s", decision.kind, f" ({why})" if why else "")
             if decision.kind == "guest":
                 return {"guest": True}
+            # Clear any persisted idle checkpoint once a new turn goes in flight so a mid-turn
+            # crash can never resume a half-written trajectory; a fresh checkpoint is persisted
+            # only when the turn finishes cleanly at end_turn.
+            if self._ckpt_persisted or disk_ckpt is not None:
+                invalidate_ckpt = True
+                self._ckpt_persisted = False
             self.owner_token = token
             if decision.kind == "resume_held":
                 gen = self.gen
@@ -1465,6 +1566,14 @@ class Conversation:
                 self.view = _inflight_view(messages)  # busy semantics match the continue branch
                 need_switch = True
                 switch_delta = decision.delta
+            elif decision.kind == "disk_resume":
+                gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
+                self.nudged = False
+                self.guard, self.guard_refusals = set(), 0
+                self.view = _inflight_view(messages)  # live while resuming: concurrent /btw is a guest
+                need_resume = True
             else:  # supersede / replay
                 pending_usage = self._retire("superseded" if decision.kind == "supersede" else "replay")
                 gen = self.gen
@@ -1473,20 +1582,25 @@ class Conversation:
                 self.nudged = False
                 self.view = _inflight_view(messages)  # live while opening: a concurrent /btw is a guest (F2)
                 need_open = True
-        # Durable usage writes run OUTSIDE self.lock (never file I/O under the
+        # Durable usage/checkpoint writes run OUTSIDE self.lock (never file I/O under the
         # conversation lock; the lock contract forbids blocking cancel on I/O).
         self._flush_usage(pending_usage)
-        return {"gen": gen, "need_open": need_open, "need_switch": need_switch, "switch_delta": switch_delta,
+        if invalidate_ckpt:
+            self._clear_disk_checkpoint_unlocked()
+        return {"gen": gen, "need_open": need_open, "need_switch": need_switch, "need_resume": need_resume,
+                "switch_delta": switch_delta, "resume_delta": resume_delta, "resume_ckpt": resume_ckpt,
                 "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
     def finish(self, h: dict, on_open: Callable[[], None] | None = None) -> dict:
-        """Open the session (or attempt the in-place switch) if ``begin`` asked for it, then wait for the step
-        result. ``on_open`` runs once the open/switch attempt is over (success or failure); the gateway uses it
-        to release its child-cap slot."""
+        """Open the session (or attempt disk-resume / in-place switch) if ``begin`` asked for it, then wait for
+        the step result. ``on_open`` runs once the open/resume/switch attempt is over (success or failure); the
+        gateway uses it to release its child-cap slot."""
         gen = h["gen"]
         try:
-            if h["need_open"]:
+            if h.get("need_resume"):
+                self._resume_or_replay(h)
+            elif h["need_open"]:
                 self._open_interruptibly(gen, h["messages"], h["tools"], h["model"], h["tools_fp"], h["token"],
                                          h["thinking"])
             elif h.get("need_switch"):
@@ -1586,6 +1700,187 @@ class Conversation:
                 raise error
             raise ProviderError(f"could not open an Antigravity session: {type(error).__name__}: {error}") from None
 
+    def _resume_or_replay(self, h: dict) -> None:
+        """Attempt interruptible off-thread ``session/resume`` from a disk checkpoint; fail closed into replay."""
+        gen = h["gen"]
+        token: threading.Event = h["token"]
+        ckpt = h["resume_ckpt"]
+        done: dict[str, Any] = {}
+
+        def resumer() -> None:
+            try:
+                done["fallback_reason"] = self._resume_and_prompt(
+                    gen,
+                    ckpt,
+                    h["resume_delta"],
+                    h["messages"],
+                    h["tools"],
+                    h["model"],
+                    h["tools_fp"],
+                    token,
+                    h["thinking"],
+                )
+                done["error"] = None
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the create thread
+                done["error"] = exc
+
+        ctx = contextvars.copy_context()
+        th = threading.Thread(target=lambda: ctx.run(resumer), name=f"acp-resume-{gen}", daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(0.2)
+            if token.is_set():
+                raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+            if self.gen != gen and th.is_alive():
+                raise ProviderError("superseded by a newer request")
+        if token.is_set():
+            raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+        error = done.get("error")
+        if error is not None:
+            retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+            with self.lock:
+                if self.gen == gen:
+                    retired_usage = self._retire("resume-failed")
+            self._flush_usage(retired_usage)
+            self._clear_disk_checkpoint_unlocked()
+            if isinstance(error, ProviderError):
+                raise error
+            raise ProviderError(f"could not resume an Antigravity session: {type(error).__name__}: {error}") from None
+        fallback_reason = done.get("fallback_reason")
+        if fallback_reason:
+            logger.warning("acp-mcp: disk-resume failed (%s); falling back to cold-start replay", fallback_reason)
+            self._clear_disk_checkpoint_unlocked()
+            self._open_interruptibly(
+                gen, h["messages"], h["tools"], h["model"], h["tools_fp"], token, h["thinking"]
+            )
+
+    def _resume_and_prompt(
+        self,
+        gen: int,
+        ckpt: Mapping[str, Any],
+        resume_delta: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        model: str | None,
+        tools_fp: str,
+        token: threading.Event,
+        thinking: str | None = None,
+    ) -> str | None:
+        """Resume a persisted ACP session outside ``self.lock``, returning a fallback reason string on soft failure."""
+        resume_exc: Exception | None = None
+        session: AcpSession | None = None
+        server: ParkedMcpServer | None = None
+        conn: AcpConnection | None = None
+        model_key = f"{model or ''}|{thinking or ''}"
+        model_changed = model_key != str(ckpt.get("model") or "")
+        with _acp_open_guard():
+            with self.lock:
+                cancelled = token.is_set() or self.closed
+                superseded = self.gen != gen
+            if cancelled:
+                raise CancelledByUser("request cancelled while waiting for ACP open lock")
+            if superseded:
+                raise ProviderError("superseded while waiting for ACP open lock")
+            conn = self._connection(model)
+            if not conn.supports_session_resume:
+                return "ACP server does not advertise sessionCapabilities.resume"
+            server = ParkedMcpServer(
+                mcp_tools(tools),
+                lambda call: self._on_call(gen, call),
+                deadline=self.call_deadline,
+                on_deadline=lambda call: self._on_deadline(gen, call),
+            ).start()
+            gate = PermissionGate(
+                server.server_name,
+                server.tool_names,
+                on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
+                on_our_tool_completed=server.mark_completed,
+            )
+            try:
+                session = resume_session(
+                    conn,
+                    session_id=str(ckpt["session_id"]),
+                    mcp_server=server.acp_mcp_server_config(),
+                    gate=gate,
+                    model=model,
+                    thinking=thinking,
+                    switch_model_if_needed=model_changed,
+                    previous_effective_model=str(ckpt.get("effective_model") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - provider failures surface; resume failures degrade to replay
+                resume_exc = exc
+        if resume_exc is not None:
+            exc = resume_exc
+            with self.lock:
+                if self.conn is conn:
+                    self._conn_sessions += 1
+            if server is not None:
+                server.close()
+            failure = _provider_failure_class(exc)
+            if failure == "model-unsupported":
+                raise self._fail(
+                    gen,
+                    "model-unsupported",
+                    ModelUnsupported(f"Antigravity ACP model unsupported: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure == "quota":
+                raise self._fail(
+                    gen,
+                    "rate-limit",
+                    RateLimited(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure in ("auth", "replay-suppressed"):
+                raise self._fail(
+                    gen,
+                    failure,
+                    ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
+            return f"{type(exc).__name__}: {exc}"
+        assert session is not None and server is not None
+        abort: BaseException | None = None
+        with self.lock:
+            if self.conn is conn:
+                self._conn_sessions += 1
+            if self.gen != gen or token.is_set() or self.closed:
+                abort = (
+                    CancelledByUser("request cancelled")
+                    if token.is_set()
+                    else ProviderError("superseded by a newer request")
+                )
+            else:
+                self.server, self.session = server, session
+                self._rebind_session_usage(
+                    session,
+                    self._turn_session_id,
+                    getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
+                )
+                self.tools_fp, self.model = tools_fp, model_key
+                self.fence = str(ckpt.get("fence") or self.fence)
+                self._sent_est = int(ckpt.get("sent_est") or 0)
+                self._gen_output_est = int(ckpt.get("gen_output_est") or 0)
+                self.images = _Images(start_number=int(ckpt.get("image_count") or 0))
+                self._seen_sys_msgs = set(ckpt.get("seen_sys_msgs") or ())
+                self.guard, self.guard_refusals = set(), 0
+                self.view = _inflight_view(messages)
+                age_s = max(0.0, time.time() - float(ckpt.get("updated_at") or time.time()))
+                logger.info(
+                    "acp-mcp disk-resume: status=ok session=%s native_sid=%s age_s=%.0f sent_est=%d",
+                    self._turn_session_id or "-",
+                    session.session_id[:12],
+                    age_s,
+                    self._sent_est,
+                )
+                self._start_prompt(gen, render_delta(resume_delta, self.images, self._seen_sys_msgs))
+        if abort is not None:
+            server.retire()
+            server.close()
+            session.close()
+            raise abort
+        return None
+
     def cancel(self, token: threading.Event | None = None) -> None:
         """Hermes interrupt (request-scoped facade ``cancel()``).
 
@@ -1602,8 +1897,11 @@ class Conversation:
         conn, cwd, owns_cwd, prompt_thread = None, None, False, None
         retired_session: AcpSession | None = None
         retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        had_owner = False
         with self.lock:
             if token is None or self.owner_token is token:
+                had_owner = True
+                self._ckpt_persisted = False
                 prompt_thread = self.prompt_thread
                 retired_session = self.session
                 retired_usage = self._retire("cancelled")
@@ -1620,11 +1918,21 @@ class Conversation:
                 _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
                 retired_usage.extend(post_close_usage)
             self._flush_usage(retired_usage)
+            if had_owner:
+                self._clear_disk_checkpoint_unlocked()
             if owns_cwd and cwd is not None:
                 shutil.rmtree(cwd, ignore_errors=True)
 
     def close(self) -> None:
         with self.lock:
+            was_clean_idle = (
+                self.session is not None
+                and not self.view.live
+                and not self.view.retired
+                and not self.handed
+            )
+            if not was_clean_idle:
+                self._ckpt_persisted = False
             self.closed = True
             retired_session = self.session
             retired_usage = self._retire("close")
@@ -1637,6 +1945,8 @@ class Conversation:
                 _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
                 retired_usage.extend(post_close_usage)
             self._flush_usage(retired_usage)
+            if not was_clean_idle:
+                self._clear_disk_checkpoint_unlocked()
             if self._owns_cwd:
                 shutil.rmtree(self.cwd, ignore_errors=True)
 
@@ -1914,10 +2224,15 @@ class Conversation:
 
     def _on_deadline(self, gen: int, call: ParkedCall) -> None:  # before agy sees the isError (M4 order)
         retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        clear_ckpt = False
         with self.lock:
             if gen == self.gen:
+                clear_ckpt = self._ckpt_persisted
+                self._ckpt_persisted = False
                 retired_usage = self._retire("deadline")
         self._flush_usage(retired_usage)
+        if clear_ckpt:
+            self._clear_disk_checkpoint_unlocked()
 
     # ---- waiting ---------------------------------------------------------------------------------------------
 
@@ -2026,8 +2341,11 @@ class Conversation:
     def _fail(self, gen: int, reason: str, exc: ProviderError, *, drop_conn: bool = False) -> ProviderError:
         prompt_thread = None
         retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        clear_ckpt = False
         with self.lock:
             if self.gen == gen:
+                clear_ckpt = self._ckpt_persisted
+                self._ckpt_persisted = False
                 prompt_thread = self.prompt_thread
                 retired_usage = self._retire(reason)
             conn = None
@@ -2038,6 +2356,8 @@ class Conversation:
                 prompt_thread.join(timeout=0.5)
             conn.close()  # a fresh child next time (clears a sticky rate-limit flag, a dead process)
         self._flush_usage(retired_usage)
+        if clear_ckpt:
+            self._clear_disk_checkpoint_unlocked()
         return exc
 
     def _turn_usage(self, calls: list[Any]) -> Any:  # lock held
@@ -2158,6 +2478,28 @@ class Conversation:
                     # breakdown stays visible only in the raw prompt result
                     # (frames) for the live canary's telemetry report.
                     turn_usage = self._turn_usage([])
+                    ckpt_to_save: dict[str, Any] | None = None
+                    ckpt_ttl = 0.0
+                    if self._disk_resume_eligible() and self.session is not None and not self.closed:
+                        ckpt_ttl = parked_resume_ttl_seconds(self._env_source)
+                        ckpt_to_save = {
+                            "session_id": self.session.session_id,
+                            "scope": self._resume_scope,
+                            "consumed": self.view.consumed,
+                            "prefix_fp": self.view.prefix_fp,
+                            "tools_fp": hashlib.sha256(self.tools_fp.encode("utf-8")).hexdigest(),
+                            "model": self.model,
+                            "effective_model": self.session.effective_model,
+                            "fence": self.fence,
+                            "sent_est": self._sent_est,
+                            "gen_output_est": self._gen_output_est,
+                            "image_count": self.images.total_count,
+                            "seen_sys_msgs": sorted(self._seen_sys_msgs)[:256],
+                            "updated_at": time.time(),
+                        }
+                        self._ckpt_persisted = True
+                if ckpt_to_save is not None:
+                    save_parked_checkpoint(self._resume_store_path, self.key, ckpt_to_save, ttl_seconds=ckpt_ttl)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": [],
                         "finish_reason": payload.finish_reason, "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
@@ -2210,12 +2552,16 @@ class Registry:
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
-                 env_source: Mapping[str, str] | None = None):
+                 env_source: Mapping[str, str] | None = None,
+                 resume_store_path: Path | None = None,
+                 resume_scope: str = ""):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._env_source = dict(env_source) if env_source is not None else None
+        self._resume_store_path = resume_store_path
+        self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
 
@@ -2248,11 +2594,18 @@ class Registry:
                 # reaped; the next turn gets a fresh one carrying the same fence so
                 # the rendered replay prefix stays byte-identical across the stop.
                 conv = Conversation(key, self._spawn, fence=conv.fence,
-                                  max_failovers=self._max_failovers)
+                                  max_failovers=self._max_failovers, env_source=self._env_source,
+                                  resume_store_path=self._resume_store_path,
+                                  resume_scope=self._resume_scope)
                 self._conversations[key] = conv
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
-                                                            max_failovers=self._max_failovers)
+                                                            max_failovers=self._max_failovers,
+                                                            env_source=self._env_source,
+                                                            resume_store_path=self._resume_store_path,
+                                                            resume_scope=self._resume_scope)
+            elif self._env_source is not None:
+                conv._env_source = dict(self._env_source)
         if reaped:
             logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
                         len(reaped), ttl, cap)

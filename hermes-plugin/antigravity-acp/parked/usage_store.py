@@ -21,16 +21,25 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from . import plugin_config as _plugin_config
 from ._upstream import get_hermes_home
 from .usage_contract import nonnegative_usage_number, usage_update_valid
 
 logger = logging.getLogger(__name__)
 
 STATE_VERSION = 1
+PARKED_STATE_VERSION = 1
+PARKED_STATE_FILE_ENV = "HERMES_ANTIGRAVITY_ACP_PARKED_STATE_FILE"
+PARKED_DISK_RESUME_ENV = "HERMES_ANTIGRAVITY_ACP_PARKED_DISK_RESUME"
+PARKED_RESUME_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_PARKED_RESUME_TTL_SECONDS"
+DEFAULT_PARKED_RESUME_TTL_SECONDS = 7 * 24 * 60 * 60
+_DEFAULT_PARKED_MAX_ENTRIES = 512
+_MAX_SEEN_SYS_DIGESTS = 256
+_DISABLED_FLAG_TOKENS = frozenset({"0", "false", "off", "no", "disabled"})
 USAGE_TOTALS_SCHEMA = "antigravity-acp-usage-totals-v1"
 # Accumulation-semantics marker stamped on totals entries.  Issue #102 retired
 # the behavioral verdict system; sums are honestly labeled as unverified server
@@ -352,3 +361,218 @@ def record_in_turn_usage_delta(
         used=update["used"],
         native_session_id_hash=native_hash,
     )
+
+
+# ---- Parked-MCP disk-resume checkpoints (metadata & SHA-256 fingerprints only) ------------------------------
+
+
+def parked_state_path(
+    *,
+    owner_home: str = "",
+    source_env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the profile-scoped Parked-MCP resume checkpoint path, or None when unanchored."""
+    env_view = source_env if source_env is not None else os.environ
+    override = str(env_view.get(PARKED_STATE_FILE_ENV, "") or os.environ.get(PARKED_STATE_FILE_ENV, "") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    resolved_home = str(owner_home or "").strip()
+    if not resolved_home:
+        return None
+    return Path(resolved_home).expanduser() / "cache" / "antigravity-acp-parked-sessions.json"
+
+
+def parked_resume_enabled(source_env: Mapping[str, str] | None = None) -> bool:
+    """Default ON; disabled by ``0``/``false``/``off``/``no``/``disabled`` or ``parked_disk_resume: false``."""
+    env_view = source_env if source_env is not None else os.environ
+    raw = str(env_view.get(PARKED_DISK_RESUME_ENV, "") or "").strip().lower()
+    if raw:
+        return raw not in _DISABLED_FLAG_TOKENS
+    cfg = _plugin_config.get_setting("parked_disk_resume")
+    if isinstance(cfg, bool):
+        return cfg
+    return True
+
+
+def parked_resume_ttl_seconds(source_env: Mapping[str, str] | None = None) -> float:
+    """Disk checkpoint TTL in seconds (default 7 days; ``0`` disables resume)."""
+    return _plugin_config.resolve_float(
+        "parked_resume_ttl_seconds",
+        PARKED_RESUME_TTL_ENV,
+        float(DEFAULT_PARKED_RESUME_TTL_SECONDS),
+        minimum=0.0,
+        source_env=source_env,
+    )
+
+
+def _parked_key_hash(conversation_key: str) -> str:
+    return hashlib.sha256(conversation_key.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _read_parked_payload(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        return {"version": PARKED_STATE_VERSION, "entries": {}}
+    if not isinstance(payload, dict) or payload.get("version") != PARKED_STATE_VERSION:
+        return {"version": PARKED_STATE_VERSION, "entries": {}}
+    raw_entries = payload.get("entries")
+    if not isinstance(raw_entries, dict):
+        return {"version": PARKED_STATE_VERSION, "entries": {}}
+    return {"version": PARKED_STATE_VERSION, "entries": dict(raw_entries)}
+
+
+def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    session_id = str(raw.get("session_id") or "").strip()
+    scope = str(raw.get("scope") or "").strip()
+    prefix_fp = str(raw.get("prefix_fp") or "").strip()
+    tools_fp = str(raw.get("tools_fp") or "").strip()
+    fence = str(raw.get("fence") or "").strip()
+    consumed = raw.get("consumed")
+    updated_at = raw.get("updated_at")
+    if (
+        not session_id
+        or not prefix_fp
+        or not tools_fp
+        or not fence
+        or not isinstance(consumed, int)
+        or isinstance(consumed, bool)
+        or consumed <= 0
+        or not nonnegative_usage_number(updated_at)
+        or updated_at <= 0
+    ):
+        return None
+    sent_est = raw.get("sent_est", 0)
+    gen_output_est = raw.get("gen_output_est", 0)
+    image_count = raw.get("image_count", 0)
+    if (
+        not isinstance(sent_est, int) or isinstance(sent_est, bool) or sent_est < 0
+        or not isinstance(gen_output_est, int) or isinstance(gen_output_est, bool) or gen_output_est < 0
+        or not isinstance(image_count, int) or isinstance(image_count, bool) or image_count < 0
+    ):
+        return None
+    raw_seen = raw.get("seen_sys_msgs")
+    seen_sys_msgs: list[str] = []
+    if isinstance(raw_seen, list):
+        for item in raw_seen[:_MAX_SEEN_SYS_DIGESTS]:
+            if isinstance(item, str) and len(item) == 64:
+                seen_sys_msgs.append(item)
+    return {
+        "session_id": session_id,
+        "scope": scope,
+        "consumed": consumed,
+        "prefix_fp": prefix_fp,
+        "tools_fp": tools_fp,
+        "model": str(raw.get("model") or ""),
+        "effective_model": str(raw.get("effective_model") or "").strip(),
+        "fence": fence,
+        "sent_est": sent_est,
+        "gen_output_est": gen_output_est,
+        "image_count": image_count,
+        "seen_sys_msgs": seen_sys_msgs,
+        "updated_at": float(updated_at),
+    }
+
+
+def _purge_parked_entries(
+    entries: dict[str, Any],
+    *,
+    now: float,
+    ttl_seconds: float,
+    max_entries: int,
+) -> dict[str, dict[str, Any]]:
+    cutoff = now - max(0.0, float(ttl_seconds))
+    valid: dict[str, dict[str, Any]] = {}
+    for k, raw in entries.items():
+        if not isinstance(k, str):
+            continue
+        decoded = _validate_parked_entry(raw)
+        if decoded is None or decoded["updated_at"] < cutoff:
+            continue
+        valid[k] = decoded
+    if len(valid) > max_entries:
+        oldest = sorted(valid.items(), key=lambda item: item[1]["updated_at"])
+        for k, _ in oldest[: len(valid) - max_entries]:
+            valid.pop(k, None)
+    return valid
+
+
+def load_parked_checkpoint(
+    path: Path | None,
+    conversation_key: str,
+    *,
+    expected_scope: str,
+    ttl_seconds: float,
+) -> dict[str, Any] | None:
+    """Load one validated Parked-MCP resume checkpoint from disk, or None."""
+    if path is None or not conversation_key or ttl_seconds <= 0:
+        return None
+    key_hash = _parked_key_hash(conversation_key)
+    with store_lock:
+        payload = _read_parked_payload(path)
+    decoded = _validate_parked_entry(payload["entries"].get(key_hash))
+    if decoded is None:
+        return None
+    if decoded["scope"] != str(expected_scope or "").strip():
+        return None
+    if time.time() - decoded["updated_at"] > ttl_seconds:
+        return None
+    return decoded
+
+
+def save_parked_checkpoint(
+    path: Path | None,
+    conversation_key: str,
+    entry: Mapping[str, Any],
+    *,
+    ttl_seconds: float,
+    max_entries: int = _DEFAULT_PARKED_MAX_ENTRIES,
+) -> None:
+    """Atomically persist one Parked-MCP idle checkpoint (metadata/hashes only)."""
+    if path is None or not conversation_key or ttl_seconds <= 0:
+        return
+    decoded = _validate_parked_entry(dict(entry))
+    if decoded is None:
+        return
+    key_hash = _parked_key_hash(conversation_key)
+    with store_lock:
+        try:
+            with cross_process_lock(path):
+                payload = _read_parked_payload(path)
+                entries = _purge_parked_entries(
+                    payload["entries"],
+                    now=time.time(),
+                    ttl_seconds=ttl_seconds,
+                    max_entries=max(1, int(max_entries)),
+                )
+                existing = entries.get(key_hash)
+                if existing is None or decoded["updated_at"] >= existing["updated_at"]:
+                    entries[key_hash] = decoded
+                entries = _purge_parked_entries(
+                    entries,
+                    now=time.time(),
+                    ttl_seconds=ttl_seconds,
+                    max_entries=max(1, int(max_entries)),
+                )
+                write_payload(path, {"version": PARKED_STATE_VERSION, "entries": entries})
+        except (OSError, ValueError, OverflowError) as exc:
+            logger.warning("acp-mcp: parked resume checkpoint write failed: %s", exc)
+
+
+def delete_parked_checkpoint(path: Path | None, conversation_key: str) -> None:
+    """Remove one Parked-MCP checkpoint from disk (fail-open on I/O errors)."""
+    if path is None or not conversation_key or not path.exists():
+        return
+    key_hash = _parked_key_hash(conversation_key)
+    with store_lock:
+        try:
+            with cross_process_lock(path):
+                payload = _read_parked_payload(path)
+                if key_hash not in payload["entries"]:
+                    return
+                payload["entries"].pop(key_hash, None)
+                write_payload(path, {"version": PARKED_STATE_VERSION, "entries": payload["entries"]})
+        except (OSError, ValueError, OverflowError) as exc:
+            logger.debug("acp-mcp: parked resume checkpoint delete failed: %s", exc)

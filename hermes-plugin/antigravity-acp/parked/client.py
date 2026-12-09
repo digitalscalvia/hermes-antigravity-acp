@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import shutil
@@ -28,6 +29,7 @@ from .conversation import (
     Registry,
     default_max_failovers,
 )
+from .usage_store import parked_state_path
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
 THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xhigh; overrides reasoning_effort
@@ -192,6 +194,10 @@ def _registry(
         )
     )
     key = (resolved_owner, resolved_iso, command, tuple(args))
+    resume_store = parked_state_path(owner_home=resolved_owner, source_env=source_env)
+    resume_scope = hashlib.sha256(
+        f"{resolved_iso}\0{command}\0{json.dumps(list(args))}".encode("utf-8")
+    ).hexdigest()[:32]
     with _registries_lock:
         reg = _registries.get(key)
         if reg is None:
@@ -204,6 +210,8 @@ def _registry(
             reg = _registries[key] = Registry(
                 _spawn_factory(command, args, env_state=env_state, env_lock=env_lock),
                 env_source=source_env,
+                resume_store_path=resume_store,
+                resume_scope=resume_scope,
             )
         else:
             pair = _registry_env_states.get(key)
