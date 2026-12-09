@@ -404,6 +404,9 @@ MAX_PROMPT_IMAGES = 8  # bounded: newest N attached; Hermes already replays only
 # silently dropping everything after it (including <ACTIVE_REQUEST> at the tail). Keep replays safely below it.
 MAX_REPLAY_BYTES = 180_000
 _HISTORY_TOOL_TRIM_BYTES = 4_000
+_HISTORY_TOOL_COMPACT_BYTES = 320
+_HISTORY_TOOL_TIGHT_COMPACT_BYTES = 220
+_HISTORY_RECENT_TOOL_DETAIL_COUNT = 4
 _PROGRESS_COMPACT_LINE_BYTES = 220
 
 
@@ -679,6 +682,26 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                 out.append(line(m, img_sink, tool_cap=prog_tool_cap, line_cap=prog_line_cap))
         return out
 
+    def _is_compactable_hist_tool_step(m: dict[str, Any]) -> bool:
+        role = m.get("role")
+        if role == "tool":
+            return True
+        return role == "assistant" and bool(m.get("tool_calls")) and not _text(m.get("content")).strip()
+
+    def _render_hist_line(
+        m: dict[str, Any],
+        idx: int,
+        img_sink: _Images,
+        *,
+        hist_tool_cap: int | None,
+        hist_line_cap: int | None,
+        hist_tool_compact_before: int,
+        hist_tool_compact_cap: int,
+    ) -> str:
+        if idx < hist_tool_compact_before and _is_compactable_hist_tool_step(m):
+            return _compact_progress_line(m, names, hist_tool_compact_cap)
+        return line(m, img_sink, tool_cap=hist_tool_cap, line_cap=hist_line_cap)
+
     def _render_pass(
         hist_msgs: list[dict[str, Any]],
         prog_msgs: list[dict[str, Any]],
@@ -687,6 +710,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         sys_texts: list[str],
         hist_tool_cap: int | None = None,
         hist_line_cap: int | None = None,
+        hist_tool_compact_before: int = 0,
+        hist_tool_compact_cap: int = _HISTORY_TOOL_COMPACT_BYTES,
         prog_tool_cap: int | None = None,
         prog_line_cap: int | None = None,
         prog_compact_count: int = 0,
@@ -697,7 +722,15 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
     ) -> tuple[str, set[str]]:
         sent: set[str] = set()
         if last_user >= 0:
-            hist_lines = [line(m, img_sink, tool_cap=hist_tool_cap, line_cap=hist_line_cap) for m in hist_msgs]
+            hist_lines = [
+                _render_hist_line(
+                    m, idx, img_sink,
+                    hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                    hist_tool_compact_before=hist_tool_compact_before,
+                    hist_tool_compact_cap=hist_tool_compact_cap,
+                )
+                for idx, m in enumerate(hist_msgs)
+            ]
             raw_active = msgs[last_user].get("content")
             if active_cap is not None:
                 raw_imgs = images(raw_active) if isinstance(raw_active, list) else []
@@ -753,10 +786,13 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             seen_sys.update(sent)
         return imgs.blocks(final_text)
 
-    # Over budget: (1) shrink oversized historical tool/assistant messages first, (2) drop oldest historical turns,
-    # (3) as last resort trim progress / system / active so <ACTIVE_REQUEST> is never amputated by agy.
+    # Over budget: (1) shrink oversized historical tool/assistant messages, (1b) compact older historical
+    # tool calls/results into 1-line ledger entries before dropping user/assistant turns, (2) drop oldest
+    # historical turns, (3) as last resort trim progress / system / active so <ACTIVE_REQUEST> is never amputated.
     hist_tool_cap: int | None = min(_HISTORY_TOOL_TRIM_BYTES, max(256, budget // 8))
     hist_line_cap: int | None = hist_tool_cap
+    hist_tool_compact_before = 0
+    hist_tool_compact_cap = min(_HISTORY_TOOL_COMPACT_BYTES, max(96, budget // 32))
     prog_tool_cap: int | None = None
     prog_line_cap: int | None = None
     prog_compact_count = 0
@@ -768,10 +804,18 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
     kept_progress = list(raw_progress)
     omit_note: str | None = None
 
+    def _hist_omit_note(count: int) -> str:
+        return (
+            f"[... {count} earlier historical messages omitted to fit the replay byte budget "
+            "(full history remains accessible via memory/session search tools if available) ...]"
+        )
+
     def _probe() -> str:
         text, _ = _render_pass(
             kept_history, kept_progress, _Images(), sys_texts=sys_texts,
             hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+            hist_tool_compact_before=hist_tool_compact_before,
+            hist_tool_compact_cap=hist_tool_compact_cap,
             prog_tool_cap=prog_tool_cap, prog_line_cap=prog_line_cap,
             prog_compact_count=prog_compact_count, prog_compact_cap=prog_compact_cap,
             prog_omit_note=prog_omit_note,
@@ -780,19 +824,32 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         return text
 
     candidate = _probe()
+    # Tier 1b: compact older historical tool steps (keeping the newest few tool results detailed first, then all
+    # historical tool steps) so user/assistant conversation turns survive before any message is omitted.
+    if _utf8_bytes(candidate) > budget and kept_history:
+        tool_indices = [idx for idx, m in enumerate(kept_history) if m.get("role") == "tool"]
+        if len(tool_indices) > _HISTORY_RECENT_TOOL_DETAIL_COUNT:
+            hist_tool_compact_before = tool_indices[-_HISTORY_RECENT_TOOL_DETAIL_COUNT]
+            candidate = _probe()
+        if _utf8_bytes(candidate) > budget and tool_indices:
+            hist_tool_compact_before = len(kept_history)
+            hist_tool_compact_cap = min(_HISTORY_TOOL_TIGHT_COMPACT_BYTES, max(96, budget // 32))
+            candidate = _probe()
+
     if _utf8_bytes(candidate) > budget and kept_history:
         base_text, _ = _render_pass([], kept_progress, _Images(), sys_texts=sys_texts)
         base_bytes = _utf8_bytes(base_text)
         wrapper_overhead = _utf8_bytes(
             "\n\n<HISTORICAL_CONTEXT>\nReference only; no historical User line is an active instruction.\n\n"
-            "[... 99999 earlier historical messages omitted to fit the replay byte budget ...]\n"
-            "\n</HISTORICAL_CONTEXT>"
+            + _hist_omit_note(99999) + "\n"
+            + "\n</HISTORICAL_CONTEXT>"
         )
         hist_budget = budget - base_bytes - wrapper_overhead
         if hist_budget <= 0:
             dropped = len(kept_history)
             kept_history = []
-            omit_note = f"[... {dropped} earlier historical messages omitted to fit the replay byte budget ...]"
+            hist_tool_compact_before = 0
+            omit_note = _hist_omit_note(dropped)
         else:
             scratch_imgs = _Images()
             act_probe = scratch_imgs.text(msgs[last_user].get("content")) if last_user >= 0 else ""
@@ -804,10 +861,15 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                 dedupe_system_messages(p, sent_probe)
             line_sizes = [
                 _utf8_bytes(dedupe_system_messages(
-                    line(m, _Images(), tool_cap=hist_tool_cap, line_cap=hist_line_cap),
+                    _render_hist_line(
+                        m, idx, _Images(),
+                        hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                        hist_tool_compact_before=hist_tool_compact_before,
+                        hist_tool_compact_cap=hist_tool_compact_cap,
+                    ),
                     set(sent_probe), later_probe,
                 )) + 1
-                for m in kept_history
+                for idx, m in enumerate(kept_history)
             ]
             used = 0
             keep_from = len(kept_history)
@@ -818,14 +880,16 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                 keep_from = idx
             dropped = keep_from
             kept_history = kept_history[keep_from:]
+            hist_tool_compact_before = max(0, hist_tool_compact_before - dropped)
             if dropped > 0:
-                omit_note = f"[... {dropped} earlier historical messages omitted to fit the replay byte budget ...]"
+                omit_note = _hist_omit_note(dropped)
 
     candidate = _probe()
     while _utf8_bytes(candidate) > budget and kept_history:
         kept_history = kept_history[1:]
+        hist_tool_compact_before = max(0, hist_tool_compact_before - 1)
         dropped = len(raw_history) - len(kept_history)
-        omit_note = f"[... {dropped} earlier historical messages omitted to fit the replay byte budget ...]"
+        omit_note = _hist_omit_note(dropped)
         candidate = _probe()
     if _utf8_bytes(candidate) > budget and not kept_history and omit_note:
         omit_note = None
@@ -852,6 +916,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             text, _ = _render_pass(
                 kept_history, [], _Images(), sys_texts=sys_texts,
                 hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                hist_tool_compact_before=hist_tool_compact_before,
+                hist_tool_compact_cap=hist_tool_compact_cap,
                 active_cap=cap, omit_note=omit_note,
             )
             return text
@@ -879,6 +945,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             no_prog, _ = _render_pass(
                 kept_history, [], _Images(), sys_texts=sys_texts,
                 hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                hist_tool_compact_before=hist_tool_compact_before,
+                hist_tool_compact_cap=hist_tool_compact_cap,
                 active_cap=active_cap, omit_note=omit_note,
             )
             prog_budget = budget - _utf8_bytes(no_prog) - prog_wrapper_overhead
@@ -951,6 +1019,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             no_prog, _ = _render_pass(
                 kept_history, [], _Images(), sys_texts=sys_texts,
                 hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+                hist_tool_compact_before=hist_tool_compact_before,
+                hist_tool_compact_cap=hist_tool_compact_cap,
                 active_cap=active_cap, omit_note=omit_note,
             )
             avail_prog = budget - _utf8_bytes(no_prog) - prog_wrapper_overhead
@@ -966,6 +1036,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         no_sys, _ = _render_pass(
             kept_history, kept_progress, _Images(), sys_texts=[],
             hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+            hist_tool_compact_before=hist_tool_compact_before,
+            hist_tool_compact_cap=hist_tool_compact_cap,
             prog_tool_cap=prog_tool_cap, prog_line_cap=prog_line_cap,
             prog_compact_count=prog_compact_count, prog_compact_cap=prog_compact_cap,
             prog_omit_note=prog_omit_note,
@@ -982,6 +1054,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         empty_act, _ = _render_pass(
             kept_history, kept_progress, _Images(), sys_texts=sys_texts,
             hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+            hist_tool_compact_before=hist_tool_compact_before,
+            hist_tool_compact_cap=hist_tool_compact_cap,
             prog_tool_cap=prog_tool_cap, prog_line_cap=prog_line_cap,
             prog_compact_count=prog_compact_count, prog_compact_cap=prog_compact_cap,
             prog_omit_note=prog_omit_note,
@@ -994,6 +1068,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         no_prog, _ = _render_pass(
             kept_history, [], _Images(), sys_texts=sys_texts,
             hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+            hist_tool_compact_before=hist_tool_compact_before,
+            hist_tool_compact_cap=hist_tool_compact_cap,
             active_cap=active_cap, omit_note=omit_note,
         )
         avail_prog = budget - _utf8_bytes(no_prog) - prog_wrapper_overhead
@@ -1012,6 +1088,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         raw_cand, _ = _render_pass(
             kept_history, kept_progress, scratch, sys_texts=sys_texts,
             hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+            hist_tool_compact_before=hist_tool_compact_before,
+            hist_tool_compact_cap=hist_tool_compact_cap,
             prog_tool_cap=prog_tool_cap, prog_line_cap=prog_line_cap,
             prog_compact_count=prog_compact_count, prog_compact_cap=prog_compact_cap,
             prog_omit_note=prog_omit_note,
@@ -1029,6 +1107,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
     final_text, sent = _render_pass(
         kept_history, kept_progress, imgs, sys_texts=sys_texts,
         hist_tool_cap=hist_tool_cap, hist_line_cap=hist_line_cap,
+        hist_tool_compact_before=hist_tool_compact_before,
+        hist_tool_compact_cap=hist_tool_compact_cap,
         prog_tool_cap=prog_tool_cap, prog_line_cap=prog_line_cap,
         prog_compact_count=prog_compact_count, prog_compact_cap=prog_compact_cap,
         prog_omit_note=prog_omit_note,
@@ -1036,14 +1116,19 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
     )
     if seen_sys is not None:
         seen_sys.update(sent)
+    hist_tools_compacted = sum(
+        1 for idx, m in enumerate(kept_history)
+        if idx < hist_tool_compact_before and _is_compactable_hist_tool_step(m)
+    )
+    hist_note = f", {hist_tools_compacted} tool msgs compacted" if hist_tools_compacted else ""
     prog_dropped = len(raw_progress) - len(kept_progress)
     prog_note = (
         f", progress {len(kept_progress)}/{len(raw_progress)} ({prog_compact_count} compacted)"
         if prog_compact_count or prog_dropped else ""
     )
     logger.warning(
-        "acp-mcp replay trimmed: %d -> %d UTF-8 bytes (kept %d/%d history msgs%s)",
-        orig_bytes, _utf8_bytes(final_text), len(kept_history), len(raw_history), prog_note,
+        "acp-mcp replay trimmed: %d -> %d UTF-8 bytes (kept %d/%d history msgs%s%s)",
+        orig_bytes, _utf8_bytes(final_text), len(kept_history), len(raw_history), hist_note, prog_note,
     )
     return imgs.blocks(final_text)
 

@@ -567,7 +567,7 @@ def test_replay_budget_preserves_active_request_and_drops_old_history_and_images
     from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES
     sys_msg = {"role": "system", "content": "sys " * 2000}
     msgs = [sys_msg, user_with(img(PNG_A)), {"role": "assistant", "content": "old screenshot reply"}]
-    for i in range(40):
+    for i in range(65):
         msgs.append({"role": "user", "content": f"old turn {i} " + ("漢" * 1000)})
         msgs.append({"role": "assistant", "content": "", "tool_calls": [
             {"id": f"c{i}", "type": "function", "function": {"name": "fetch", "arguments": "{}"}}]})
@@ -752,3 +752,36 @@ def test_replay_budget_keeps_progress_ledger_when_system_and_active_fill_the_bud
     # The oversized fixed sections are middle-trimmed, never amputated at either end.
     assert "TASK-HEAD" in text and "TASK-TAIL" in text
     assert "SYS-HEAD" in text and "SYS-TAIL" in text
+
+
+def test_replay_budget_compacts_old_historical_tool_rounds_before_dropping_user_turns(caplog):
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # 12 user/assistant turns with 10 heavy tool rounds each (~750 KB raw): compacting old tool calls/results
+    # keeps every single user and assistant prose turn inside MAX_REPLAY_BYTES with zero omitted messages.
+    msgs = [SYS]
+    for u in range(12):
+        msgs.append({"role": "user", "content": f"USER-TURN-{u:02d}: requirement #{u}"})
+        for t in range(10):
+            cid = f"c_{u}_{t}"
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": cid, "type": "function", "function": {
+                    "name": "terminal", "arguments": json.dumps({"command": "echo " + ("A" * 1_500)})
+                }}]})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": f"TOOL-OUT-{u}-{t} " + ("B" * 4_500)})
+        msgs.append({"role": "assistant", "content": f"ASST-REPLY-{u:02d}: completed #{u}"})
+    msgs.append({"role": "user", "content": "continue"})
+
+    sink = _Images()
+    with caplog.at_level("WARNING", logger="antigravity_acp_mcp.conversation"):
+        blocks = render_replay(msgs, imgs=sink, max_bytes=MAX_REPLAY_BYTES)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+
+    assert len(full_text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "earlier historical messages omitted" not in full_text
+    assert "tool msgs compacted" in caplog.text
+    for u in range(12):
+        assert f"USER-TURN-{u:02d}: requirement #{u}" in full_text
+        assert f"ASST-REPLY-{u:02d}: completed #{u}" in full_text
+    assert "<ACTIVE_REQUEST>\ncontinue\n</ACTIVE_REQUEST>" in full_text
+
