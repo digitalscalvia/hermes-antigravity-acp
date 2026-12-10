@@ -785,3 +785,92 @@ def test_replay_budget_compacts_old_historical_tool_rounds_before_dropping_user_
         assert f"ASST-REPLY-{u:02d}: completed #{u}" in full_text
     assert "<ACTIVE_REQUEST>\ncontinue\n</ACTIVE_REQUEST>" in full_text
 
+
+def test_replay_budget_preserves_long_prose_when_tool_trim_fits():
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # Raw replay (~200 KB) exceeds MAX_REPLAY_BYTES because of historical tool outputs,
+    # while trimming tool outputs alone drops it well under budget (~70 KB): historical
+    # user/assistant prose messages above 4 KB must stay completely intact.
+    msgs = [
+        SYS,
+        {"role": "user", "content": "USER-HEAD " + ("u" * 2_400) + " USER-MID-SENTINEL " + ("u" * 2_400) + " USER-TAIL"},
+    ]
+    for i in range(12):
+        cid = f"t{i}"
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"idx": i})}}]})
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"TOOL-{i}-HEAD " + ("x" * 16_000) + f" TOOL-{i}-TAIL"})
+    msgs.append({
+        "role": "assistant",
+        "content": "ASST-HEAD " + ("a" * 2_800) + " ASST-MID-SENTINEL " + ("a" * 2_800) + " ASST-TAIL",
+    })
+    msgs.append({"role": "user", "content": "ok option 1"})
+
+    blocks = render_replay(msgs, imgs=_Images(), max_bytes=MAX_REPLAY_BYTES)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+
+    assert len(full_text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "in tool output ...]" in full_text
+    assert "USER-MID-SENTINEL" in full_text
+    assert "ASST-MID-SENTINEL" in full_text
+    assert "in user message ...]" not in full_text
+    assert "in assistant message ...]" not in full_text
+    assert "earlier historical messages omitted" not in full_text
+
+
+def test_replay_budget_preserves_long_prose_when_tool_compaction_fits(caplog):
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # Many tool rounds force Tier 1b tool compaction, leaving plenty of room for 5.5 KB
+    # assistant prose replies: those replies must remain untrimmed.
+    msgs = [SYS]
+    for u in range(10):
+        msgs.append({"role": "user", "content": f"TURN-{u:02d}"})
+        for t in range(8):
+            cid = f"tc_{u}_{t}"
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": cid, "type": "function", "function": {
+                    "name": "terminal", "arguments": json.dumps({"cmd": f"step_{u}_{t}"})}}]})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": f"OUT-{u}-{t} " + ("z" * 6_000)})
+        msgs.append({
+            "role": "assistant",
+            "content": f"REPLY-{u:02d}-HEAD " + ("r" * 2_600) + f" REPLY-{u:02d}-MID " + ("r" * 2_600) + f" REPLY-{u:02d}-TAIL",
+        })
+    msgs.append({"role": "user", "content": "proceed"})
+
+    with caplog.at_level("WARNING", logger="antigravity_acp_mcp.conversation"):
+        blocks = render_replay(msgs, imgs=_Images(), max_bytes=MAX_REPLAY_BYTES)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+
+    assert len(full_text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "tool msgs compacted" in caplog.text
+    assert "earlier historical messages omitted" not in full_text
+    assert "in assistant message ...]" not in full_text
+    for u in range(10):
+        assert f"REPLY-{u:02d}-MID" in full_text
+
+
+def test_replay_budget_caps_long_prose_only_when_still_over_budget():
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # Pure prose history (~250 KB) exceeds MAX_REPLAY_BYTES with no tool outputs to trim:
+    # Tier 1c kicks in to shrink individual prose lines before dropping any turns.
+    msgs = [SYS]
+    for u in range(10):
+        msgs.append({"role": "user", "content": f"Q-{u:02d}"})
+        msgs.append({
+            "role": "assistant",
+            "content": f"LONG-{u:02d}-HEAD " + ("p" * 25_000) + f" LONG-{u:02d}-TAIL",
+        })
+    msgs.append({"role": "user", "content": "final question"})
+
+    blocks = render_replay(msgs, imgs=_Images(), max_bytes=MAX_REPLAY_BYTES)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+
+    assert len(full_text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "in assistant message ...]" in full_text
+    assert "earlier historical messages omitted" not in full_text
+    for u in range(10):
+        assert f"LONG-{u:02d}-HEAD" in full_text
+        assert f"LONG-{u:02d}-TAIL" in full_text

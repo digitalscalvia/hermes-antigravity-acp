@@ -851,11 +851,12 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             seen_sys.update(sent)
         return _blocks(final_text)
 
-    # Over budget: (1) shrink oversized historical tool/assistant messages, (1b) compact older historical
-    # tool calls/results into 1-line ledger entries before dropping user/assistant turns, (2) drop oldest
-    # historical turns, (3) as last resort trim progress / system / active so <ACTIVE_REQUEST> is never amputated.
+    # Over budget: (1a) shrink oversized historical tool outputs while keeping user/assistant prose intact,
+    # (1b) compact older historical tool calls/results into 1-line ledger entries, (1c) shrink oversized
+    # historical user/assistant lines only if still over budget, (2) drop oldest historical turns,
+    # (3) as last resort trim progress / system / active so <ACTIVE_REQUEST> is never amputated.
     hist_tool_cap: int | None = min(_HISTORY_TOOL_TRIM_BYTES, max(256, budget // 8))
-    hist_line_cap: int | None = hist_tool_cap
+    hist_line_cap: int | None = None
     hist_tool_compact_before = 0
     hist_tool_compact_cap = min(_HISTORY_TOOL_COMPACT_BYTES, max(96, budget // 32))
     prog_tool_cap: int | None = None
@@ -890,7 +891,7 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
 
     candidate = _probe()
     # Tier 1b: compact older historical tool steps (keeping the newest few tool results detailed first, then all
-    # historical tool steps) so user/assistant conversation turns survive before any message is omitted.
+    # historical tool steps) so user/assistant conversation turns survive intact before trimming or omitting them.
     if _utf8_bytes(candidate) > budget and kept_history:
         tool_indices = [idx for idx, m in enumerate(kept_history) if m.get("role") == "tool"]
         if len(tool_indices) > _HISTORY_RECENT_TOOL_DETAIL_COUNT:
@@ -900,6 +901,11 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             hist_tool_compact_before = len(kept_history)
             hist_tool_compact_cap = min(_HISTORY_TOOL_TIGHT_COMPACT_BYTES, max(96, budget // 32))
             candidate = _probe()
+
+    # Tier 1c: only cap historical user/assistant lines if shrinking/compacting tool outputs still exceeded budget.
+    if _utf8_bytes(candidate) > budget and kept_history:
+        hist_line_cap = hist_tool_cap
+        candidate = _probe()
 
     if _utf8_bytes(candidate) > budget and kept_history:
         base_text, _ = _render_pass([], kept_progress, _Images(), sys_texts=sys_texts)
