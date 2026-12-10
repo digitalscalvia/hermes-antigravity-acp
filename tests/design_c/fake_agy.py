@@ -182,6 +182,8 @@ def main():
                 emit({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "session/new":
             state["next_sid"] += 1
+            while f"s{state['next_sid']}" in state.get("resumed_sids", ()):
+                state["next_sid"] += 1
             sid = f"s{state['next_sid']}"
             state["sessions"][sid] = params["mcpServers"][0] if params.get("mcpServers") else None
             log(ev="new", sid=sid, meta=params.get("_meta"))
@@ -203,6 +205,7 @@ def main():
             if B.get("resume_error") is not None:
                 emit({"jsonrpc": "2.0", "id": rid, "error": B["resume_error"]})
                 continue
+            state.setdefault("resumed_sids", set()).add(sid)
             state["sessions"][sid] = params["mcpServers"][0] if params.get("mcpServers") else None
             result = {}
             if B.get("resume_mismatch_sid"):
@@ -218,7 +221,11 @@ def main():
             emit({"jsonrpc": "2.0", "id": rid, "result": result})
         elif method in ("session/set_model", "session/set_config_option"):
             sid_q = params.get("sessionId")
-            if B.get("reject_mid_session_switch") and sid_q in state["prompted"]:
+            if (
+                B.get("reject_set_model")
+                or (B.get("reject_set_model_on_resume") and sid_q in state.get("resumed_sids", ()))
+                or (B.get("reject_mid_session_switch") and sid_q in state["prompted"])
+            ):
                 emit({"jsonrpc": "2.0", "id": rid,
                       "error": {"code": -32602, "message": "switch not allowed mid-session"}})
                 continue

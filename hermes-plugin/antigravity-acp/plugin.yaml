@@ -45,6 +45,16 @@ config_schema:
     default: 1800.0
     label: "Parked idle TTL (seconds)"
     description: "Seconds an idle Parked-MCP warm child is kept before reaping (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS."
+  parked_disk_resume:
+    type: bool
+    default: true
+    label: "Parked: disk-backed session resume"
+    description: "Persist idle Parked-MCP resume checkpoints (0600 JSON, hashed keys/fingerprints plus raw native session_id, zero prompt/reply text) under <hermes_home>/cache/antigravity-acp-parked-sessions.json so idle conversations resume via session/resume after restarts or idle reaping. Opt out via false or HERMES_ANTIGRAVITY_ACP_PARKED_DISK_RESUME=0."
+  parked_resume_ttl_seconds:
+    type: float
+    default: 604800.0
+    label: "Parked disk-resume TTL (seconds)"
+    description: "Retention TTL in seconds for persisted Parked-MCP disk-resume checkpoints (default 7 days; 0 disables disk resume). Overridden by HERMES_ANTIGRAVITY_ACP_PARKED_RESUME_TTL_SECONDS."
   max_sessions_per_conn:
     type: int
     default: 3

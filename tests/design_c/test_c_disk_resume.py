@@ -314,3 +314,46 @@ def test_disk_resume_excludes_background_review_and_delegated_child_contextvars(
         assert load_parked_checkpoint(store, hashed_key, expected_scope="sc", ttl_seconds=3600) is not None
     finally:
         conv_ok.close()
+
+
+def test_disk_resume_closes_and_detaches_resumed_session_when_select_model_fails(tmp_path: Path) -> None:
+    store = tmp_path / "parked-sessions.json"
+    extra_models = {
+        "available_models": [{"modelId": m} for m in _GROUP],
+        "current_model": "fake-model-a-low",
+        "session_close": True,
+    }
+    reg1 = Registry(_make_spawn(tmp_path / "sm1.log", [[{"text": "r1"}]], extra=extra_models),
+                    resume_store_path=store, resume_scope="sc")
+    msgs = [SYS, {"role": "user", "content": "u1"}]
+    try:
+        reg1.get("k-sm").run(msgs, TOOLS, "fake-model-a-low", thinking="low")
+    finally:
+        reg1.close_all()
+
+    # On restart, request a model change whose set_model RPC fails on the resumed session ->
+    # resume_session() must close & detach the resumed session (s1) before Conversation falls back
+    # to cold-start replay (new session) on the SAME warm connection.
+    log2 = tmp_path / "sm2.log"
+    extra_fail = {**extra_models, "reject_set_model_on_resume": True}
+    reg2 = Registry(_make_spawn(log2, [[{"text": "fallback ok"}]], extra=extra_fail),
+                    resume_store_path=store, resume_scope="sc")
+    msgs2 = [*msgs, {"role": "assistant", "content": "r1"}, {"role": "user", "content": "u2"}]
+    try:
+        conv2 = reg2.get("k-sm")
+        r2 = conv2.run(msgs2, TOOLS, "fake-model-a-high", thinking="high")
+        assert r2["text"] == "fallback ok"
+        assert conv2.conn is not None and conv2.session is not None
+        # Fallback opened a fresh session on the same warm conn; resumed s1 was closed & detached.
+        ev2 = events(log2)
+        assert [e["ev"] for e in ev2 if e["ev"] in ("resume", "close_session", "new")] == [
+            "resume",
+            "close_session",
+            "new",
+        ]
+        assert next(e for e in ev2 if e["ev"] == "close_session")["sid"] == "s1"
+        assert len(conv2.conn._sessions) == 1
+        assert conv2.session.session_id in conv2.conn._sessions
+    finally:
+        reg2.close_all()
+

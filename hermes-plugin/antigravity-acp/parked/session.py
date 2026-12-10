@@ -277,7 +277,11 @@ def resume_session(
                 session.updates.get_nowait()
             except queue.Empty:
                 break
-        picked = select_model(conn, session.session_id, res, model or "", thinking)
+        try:
+            picked = select_model(conn, session.session_id, res, model or "", thinking)
+        except Exception:
+            session.close()
+            raise
     session.effective_model = picked or reported_model or previous_effective_model
     logger.info("acp-mcp resumed model selection: requested_model=%s thinking=%s effective_model=%s",
                 model or "-", thinking or "-", session.effective_model or "-")

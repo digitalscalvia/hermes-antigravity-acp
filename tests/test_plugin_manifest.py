@@ -69,6 +69,8 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "collapse_effort_models": "bool",
     "max_idle_warm": "int",
     "idle_ttl_seconds": "float",
+    "parked_disk_resume": "bool",
+    "parked_resume_ttl_seconds": "float",
     "max_sessions_per_conn": "int",
     "step_deadline_seconds": "float",
     "initialize_timeout_seconds": "float",

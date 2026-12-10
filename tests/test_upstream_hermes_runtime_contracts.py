@@ -1102,7 +1102,7 @@ def test_needed_compaction_still_fires_with_valid_anchor_c2():
 
 
 def test_real_upstream_manifest_config_schema_parses_cleanly():
-    """Core's real ``plugins_manifest`` parser accepts our 20-key ``config_schema``."""
+    """Core's real ``plugins_manifest`` parser accepts our 22-key ``config_schema``."""
     plugins_manifest = pytest.importorskip("hermes_cli.plugins_manifest")
     if not hasattr(plugins_manifest, "parse_manifest_file") or not hasattr(
         plugins_manifest, "validate_config_schema"
@@ -1115,7 +1115,7 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
     assert manifest is not None
     if not hasattr(manifest, "config_schema"):
         pytest.skip("PluginManifest.config_schema not present in this Hermes release")
-    assert len(manifest.config_schema) == 20
+    assert len(manifest.config_schema) == 22
     assert (
         plugins_manifest.validate_config_schema(
             manifest.key,
@@ -1124,6 +1124,8 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
                 "thinking_level": "xhigh",
                 "max_idle_warm": 4,
                 "idle_ttl_seconds": 60.0,
+                "parked_disk_resume": True,
+                "parked_resume_ttl_seconds": 86400.0,
                 "trace": True,
             },
         )
